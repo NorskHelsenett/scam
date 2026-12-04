@@ -145,7 +145,8 @@ func rorIdentityLoop(ctx context.Context, clientset *kubernetes.Clientset, clust
 		}
 
 		if apikey := resolveRorApiKey(clientset); apikey != "" {
-			if id := fetchRorIdentity(endpoint, apikey); id != (rorIdentity{}) && id != current {
+			fetched, clusterOK := fetchRorIdentity(endpoint, apikey)
+			if id := mergeRorIdentity(current, fetched, clusterOK); id != (rorIdentity{}) && id != current {
 				name := resolveClusterName(id.Name)
 				env := resolveEnvironment(id.Environment)
 				collector.SetClusterAttrs(clusterAttrSet(name, clusterID, env, id))
@@ -183,11 +184,14 @@ func resolveRorRefreshInterval() time.Duration {
 // V2 Self() for the cluster UUID (user.uid — the identifier ROR keys ACL
 // grants by) and the slug (user.name), plus the Type=Cluster assertion —
 // then /v1/clusters/<id> for the display name and environment (Self()'s
-// response carries neither). Returns a zero value when Self() fails.
-func fetchRorIdentity(endpoint, apikey string) rorIdentity {
+// response carries neither). Returns a zero value when Self() fails;
+// clusterOK is false when only the /v1/clusters hop failed, in which
+// case Name and Environment are empty for lack of an answer, not
+// because ROR has none (see mergeRorIdentity).
+func fetchRorIdentity(endpoint, apikey string) (id rorIdentity, clusterOK bool) {
 	name, uid := rorSelfLookup(endpoint, apikey)
 	if name == "" {
-		return rorIdentity{}
+		return rorIdentity{}, false
 	}
 	if uid == "" {
 		// Older ROR servers don't return user.uid yet — keep the slug as
@@ -195,13 +199,40 @@ func fetchRorIdentity(endpoint, apikey string) rorIdentity {
 		// never regress below the prior "uid = Self().Name" behaviour.
 		uid = name
 	}
-	slug, displayName, env := rorClusterLookup(endpoint, apikey, name)
+	slug, displayName, env, ok := rorClusterLookup(endpoint, apikey, name)
 	if slug == "" {
 		// /v1/clusters didn't answer (or carried no clusterId) — keep the
 		// self slug, so ror_metadata.cluster_id is never empty.
 		slug = name
 	}
-	return rorIdentity{UID: uid, Slug: slug, Name: displayName, Environment: env}
+	return rorIdentity{UID: uid, Slug: slug, Name: displayName, Environment: env}, ok
+}
+
+// mergeRorIdentity combines a fresh lookup with the identity in use.
+//
+//   - A zero fetched value (Self() failed) keeps prev entirely.
+//   - A full lookup (clusterOK) replaces prev: ROR is authoritative.
+//   - A partial lookup (Self() answered, /v1/clusters did not) for the
+//     same cluster keeps prev's Slug, Name and Environment, which the
+//     failed hop would otherwise blank out until the next refresh (an
+//     hour by default). UID comes from Self() and is always taken.
+//   - A partial lookup for a different cluster (UID changed: the apikey
+//     was rebound) takes the fetched value as is; prev's fields describe
+//     another cluster and must not be carried over.
+func mergeRorIdentity(prev, fetched rorIdentity, clusterOK bool) rorIdentity {
+	if fetched == (rorIdentity{}) {
+		return prev
+	}
+	if clusterOK || prev.UID == "" || prev.UID != fetched.UID {
+		return fetched
+	}
+	merged := fetched
+	if prev.Slug != "" {
+		merged.Slug = prev.Slug
+	}
+	merged.Name = prev.Name
+	merged.Environment = prev.Environment
+	return merged
 }
 
 // rorSelfLookup returns the cluster's /v2/self identity: name (the slug
@@ -237,15 +268,17 @@ func rorSelfLookup(endpoint, apikey string) (name, uid string) {
 // GroupVersionKind we'd have to guess at, and we only want three fields
 // off the response. id is the self slug (/v2/self user.name); ROR also
 // resolves the cluster from the UUID, but the slug is what we carry.
-// Returns the human-readable slug (clusterId), display name, and env.
-func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string) {
+// Returns the human-readable slug (clusterId), display name, and env;
+// ok is false when the lookup failed (as opposed to answering with
+// empty fields).
+func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string, ok bool) {
 	url := strings.TrimRight(endpoint, "/") + "/v1/clusters/" + id
 	ctx, cancel := context.WithTimeout(context.Background(), rorLookupTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		collector.Log.Warn("ror cluster fetch build request failed", "err", err)
-		return "", "", ""
+		return "", "", "", false
 	}
 	req.Header.Set("X-API-KEY", apikey)
 	req.Header.Set("Accept", "application/json")
@@ -253,7 +286,7 @@ func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string) {
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		collector.Log.Warn("ror cluster fetch failed", "url", url, "err", err)
-		return "", "", ""
+		return "", "", "", false
 	}
 	defer resp.Body.Close()
 
@@ -261,7 +294,7 @@ func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string) {
 	if resp.StatusCode >= 300 {
 		collector.Log.Warn("ror cluster fetch non-2xx",
 			"url", url, "status", resp.StatusCode, "body", truncate(string(body), 512))
-		return "", "", ""
+		return "", "", "", false
 	}
 	var out struct {
 		ClusterId   string `json:"clusterId"`
@@ -270,9 +303,9 @@ func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string) {
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		collector.Log.Warn("ror cluster decode failed", "err", err, "body", truncate(string(body), 256))
-		return "", "", ""
+		return "", "", "", false
 	}
-	return strings.TrimSpace(out.ClusterId), strings.TrimSpace(out.ClusterName), strings.TrimSpace(out.Environment)
+	return strings.TrimSpace(out.ClusterId), strings.TrimSpace(out.ClusterName), strings.TrimSpace(out.Environment), true
 }
 
 // resolveRorApiKey returns the apikey value, never logging the value

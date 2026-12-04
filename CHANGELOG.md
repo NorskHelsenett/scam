@@ -8,6 +8,52 @@ release. Bump it (and write the notes) in a PR; when that PR merges to
 section as the notes, plus the matching image and Helm chart. You never
 create tags by hand.
 
+## [0.4.1] - 2026-12-04
+
+### Fixes
+
+- Shutdown no longer cuts off the final push: `main` waits for the push
+  loop's last flush (bounded by the 10s shutdown flush timeout). A
+  SIGTERM during cache sync or the cluster_id lookup now exits 0 instead
+  of 1.
+- Push backoff grows as intended (30s, 1m, 2m, 4m, then 5m). It used to
+  count itself down to zero and restart at 30s on every retry.
+- Buffer overflow is no longer silent. Dropped records are counted and
+  logged, and a reconcile snapshot is fired once the buffer drains
+  (subject to the cooldown). The buffer is bounded by bytes (24 MiB) as
+  well as records (now 20,000).
+- The startup snapshot no longer overruns the buffer on large clusters.
+  The push loop starts before the snapshot, a full batch wakes it at once
+  instead of at the next 30s tick, and the snapshot waits for the buffer
+  to drain (at most 2 minutes per snapshot, and never while the push loop
+  is backing off).
+- A record SPAM refuses (400 or 413) no longer blocks the queue forever:
+  the batch is bisected, the bad record is dropped with an error log, and
+  the rest are delivered in order. 5xx and network errors are still
+  retried.
+- cluster_id is retried with backoff (1s up to 1m) until the kube-system
+  lookup succeeds. A transient API error at boot used to leave it empty
+  for the life of the process.
+- A ROR refresh whose `/v1/clusters` lookup fails no longer blanks the
+  cluster name and environment: for the same cluster UID, the previous
+  values are kept.
+- `snapshot_type: "init"` is sent at most once per process. Every other
+  snapshot, including the overflow reconcile, is `"reconcile"`, which SPAM
+  relies on to reset its ACK watermark only on a real restart.
+
+### Features
+
+- The heartbeat reports delivery health: `push_buffer_records`,
+  `push_buffer_bytes`, `push_dropped_total`, `push_rejected_total`,
+  `push_consecutive_failures` and `last_push_success_unix`. These fields
+  are additive.
+
+### CI
+
+- New `Test` workflow: gofmt, `go vet` and `go test -race` on every PR and
+  on main. The suite includes a fake SPAM that applies SPAM's ingest and
+  ACK rules, before and after SPAM #184.
+
 ## [0.4.0] - 2026-12-04
 
 ### Features

@@ -67,6 +67,7 @@ func DumpSorted[T any](kind string, items []T, less func(a, b T) bool, emit func
 	sort.Slice(items, func(i, j int) bool { return less(items[i], items[j]) })
 	emitted := 0
 	for _, it := range items {
+		paceSnapshot()
 		emitted += emit(it)
 	}
 	Log.Info("initial snapshot", "kind", kind, "cached", len(items), "emitted", emitted)

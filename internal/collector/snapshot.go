@@ -8,6 +8,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -24,6 +26,49 @@ import (
 )
 
 const defaultSnapshotInterval = 6 * time.Hour
+
+// snapshotPaceBudget bounds how long one snapshot may spend waiting for
+// the push buffer to drain (see SnapshotPace). Past it the rest of the
+// snapshot is written unpaced and overflow, if any, is counted and
+// recovered by a later reconcile.
+const snapshotPaceBudget = 2 * time.Minute
+
+var (
+	// snapshotMu serialises full snapshots: the periodic loop and the
+	// push loop's reconcile trigger can otherwise interleave two
+	// SNAPSHOT_BEGIN/END envelopes.
+	snapshotMu sync.Mutex
+	// SnapshotPace, when set (push enabled), blocks until the push
+	// buffer has room or the deadline passes; false means stop pacing.
+	// Set once by main before the first snapshot.
+	SnapshotPace func(deadline time.Time) bool
+	// paceUntil is the current snapshot's pacing deadline; zero when
+	// not pacing. Guarded by snapshotMu.
+	paceUntil time.Time
+	// initSnapshotDone makes snapshot_type "init" a once-per-process
+	// value. SPAM resets its ACK watermark on an init SNAPSHOT_BEGIN
+	// (event ids restart with the process), so a second init in the same
+	// process would move it backwards and cost a spurious reconcile.
+	initSnapshotDone atomic.Bool
+)
+
+// ReconcileTrigger returns the snapshot trigger the push loop fires on
+// an ACK mismatch or after dropping records. It is always a
+// "reconcile": only the startup snapshot is "init".
+func ReconcileTrigger(rs SnapshotResources) func() {
+	return func() { EmitFullSnapshot(rs, "reconcile") }
+}
+
+// paceSnapshot is called before each snapshot record. Only reached from
+// EmitFullSnapshot, under snapshotMu.
+func paceSnapshot() {
+	if SnapshotPace == nil || paceUntil.IsZero() {
+		return
+	}
+	if !SnapshotPace(paceUntil) {
+		paceUntil = time.Time{}
+	}
+}
 
 // SnapshotResources bundles every informer touched by a full reconcile
 // snapshot. Populated once in main() after cache sync, then passed by
@@ -75,6 +120,16 @@ func newSnapshotID() string {
 // then SNAPSHOT_END. snapshotType is "init" on startup and "reconcile"
 // from SnapshotLoop (or ACK-mismatch trigger once that lands).
 func EmitFullSnapshot(rs SnapshotResources, snapshotType string) {
+	snapshotMu.Lock()
+	defer snapshotMu.Unlock()
+	paceUntil = time.Now().Add(snapshotPaceBudget)
+	defer func() { paceUntil = time.Time{} }()
+
+	if snapshotType == "init" && !initSnapshotDone.CompareAndSwap(false, true) {
+		Log.Warn("snapshot: init already emitted by this process; sending reconcile")
+		snapshotType = "reconcile"
+	}
+
 	id := newSnapshotID()
 	Log.Info("SNAPSHOT_BEGIN",
 		"kind", "Snapshot",
