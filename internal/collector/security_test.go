@@ -18,22 +18,22 @@ func ptr[T any](v T) *T { return &v }
 
 func TestFilterAnnotations(t *testing.T) {
 	in := map[string]string{
-		"ipam.vitistack.io/zone":                            "inet",
-		"securitypolicies.vitistack.io/lists":               "expose-nhn-office-devops",
-		"cert-manager.io/cluster-issuer":                    "letsencrypt-prod",
-		"ako.vmware.com/l4rule":                             "my-rule",
-		"ako.vmware.com/host-fqdn-vs-uuid-map":              `{"a":"b"}`,
+		"ipam.vitistack.io/zone":                             "inet",
+		"securitypolicies.vitistack.io/lists":                "expose-nhn-office-devops",
+		"cert-manager.io/cluster-issuer":                     "letsencrypt-prod",
+		"ako.vmware.com/l4rule":                              "my-rule",
+		"ako.vmware.com/host-fqdn-vs-uuid-map":               `{"a":"b"}`,
 		"nginx.ingress.kubernetes.io/whitelist-source-range": "10.0.0.0/8",
-		"nginx.ingress.kubernetes.io/configuration-snippet": "more_set_headers x",
-		"kubectl.kubernetes.io/last-applied-configuration":  "{...}",
-		"dns.nhn.no/override-ttl":                           string(make([]byte, maxAnnotationValueLen+1)),
+		"nginx.ingress.kubernetes.io/configuration-snippet":  "more_set_headers x",
+		"kubectl.kubernetes.io/last-applied-configuration":   "{...}",
+		"dns.nhn.no/override-ttl":                            string(make([]byte, maxAnnotationValueLen+1)),
 	}
 	got := FilterAnnotations(in)
 	want := map[string]string{
-		"ipam.vitistack.io/zone":                            "inet",
-		"securitypolicies.vitistack.io/lists":               "expose-nhn-office-devops",
-		"cert-manager.io/cluster-issuer":                    "letsencrypt-prod",
-		"ako.vmware.com/l4rule":                             "my-rule",
+		"ipam.vitistack.io/zone":                             "inet",
+		"securitypolicies.vitistack.io/lists":                "expose-nhn-office-devops",
+		"cert-manager.io/cluster-issuer":                     "letsencrypt-prod",
+		"ako.vmware.com/l4rule":                              "my-rule",
 		"nginx.ingress.kubernetes.io/whitelist-source-range": "10.0.0.0/8",
 	}
 	if !reflect.DeepEqual(got, want) {
