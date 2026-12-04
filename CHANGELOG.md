@@ -8,6 +8,28 @@ release. Bump it (and write the notes) in a PR; when that PR merges to
 section as the notes, plus the matching image and Helm chart. You never
 create tags by hand.
 
+## [0.4.2] - 2026-12-04
+
+### Fixes
+
+- Container records no longer lose the `registry` when the image spec
+  names no registry but has a dot further down the path
+  (`org/sub.team/app`): the registry is now detected from the first path
+  component only, and the repo is taken from the resolved imageID.
+- Traefik `hosts` no longer drops a `HostRegexp` whose pattern contains
+  a `)` (such as `example\.(com|org)`), and now also reads
+  `HostSNIRegexp` and Traefik v2 double-quoted arguments.
+- Gateway API backend `weight` keeps an explicit `0` (backend disabled)
+  instead of omitting it, which read as the default weight 1.
+
+### Maintenance
+
+- CI installs a pinned, checksum-verified yq instead of the `latest`
+  release before it rewrites and pushes the Helm chart.
+- The Helm chart declares `license: MIT`.
+- Tests for the KUBE_CLIENT_QPS/BURST and ROR_REFRESH_INTERVAL parsing.
+- `UInt32` is renamed `Int32` to match the signed type it returns.
+
 ## [0.4.0] - 2026-12-04
 
 ### Features

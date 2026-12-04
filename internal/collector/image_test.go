@@ -47,6 +47,27 @@ func TestSplitImage(t *testing.T) {
 			wantRepo: "docker.io/traefik",
 			wantTag:  "v3.0",
 		},
+		{
+			name:     "dot in a non-registry path component still falls back to imageID",
+			spec:     "org/sub.team/app",
+			imageID:  "docker-pullable://registry.example.com/org/sub.team/app@sha256:aaa111",
+			wantRepo: "registry.example.com/org/sub.team/app",
+			wantHash: "sha256:aaa111",
+		},
+		{
+			name:     "spec with registry host keeps its own repo",
+			spec:     "registry.example.com/org/app",
+			imageID:  "docker-pullable://mirror.example.com/org/app@sha256:bbb222",
+			wantRepo: "registry.example.com/org/app",
+			wantHash: "sha256:bbb222",
+		},
+		{
+			name:     "spec with host:port registry keeps its own repo",
+			spec:     "registry:5000/app",
+			imageID:  "registry:5000/app@sha256:ccc333",
+			wantRepo: "registry:5000/app",
+			wantHash: "sha256:ccc333",
+		},
 	}
 
 	for _, tt := range tests {

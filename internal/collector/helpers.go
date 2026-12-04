@@ -48,9 +48,21 @@ func UStringSlice(obj map[string]any, path ...string) []string {
 	return s
 }
 
-func UInt32(obj map[string]any, path ...string) int32 {
+// Int32 reads an integer field as int32 (Kubernetes ports and weights are
+// int32). Missing or non-integer fields read as 0.
+func Int32(obj map[string]any, path ...string) int32 {
 	n, _, _ := unstructured.NestedInt64(obj, path...)
 	return int32(n)
+}
+
+// Int32Ptr is Int32 that keeps "absent" apart from an explicit 0.
+func Int32Ptr(obj map[string]any, path ...string) *int32 {
+	n, found, err := unstructured.NestedInt64(obj, path...)
+	if !found || err != nil {
+		return nil
+	}
+	v := int32(n)
+	return &v
 }
 
 func derefStr(p *string) string {
