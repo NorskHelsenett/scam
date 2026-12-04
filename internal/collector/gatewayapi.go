@@ -155,7 +155,7 @@ func parseListeners(u *unstructured.Unstructured) []gwListener {
 		}
 		l := gwListener{
 			Name:              UStr(m, "name"),
-			Port:              UInt32(m, "port"),
+			Port:              Int32(m, "port"),
 			Protocol:          UStr(m, "protocol"),
 			Hostname:          UStr(m, "hostname"),
 			TLSMode:           UStr(m, "tls", "mode"),
@@ -221,7 +221,7 @@ type backendRef struct {
 	Namespace string `json:"namespace,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Port      int32  `json:"port,omitempty"`
-	Weight    int32  `json:"weight,omitempty"`
+	Weight    *int32 `json:"weight,omitempty"` // nil = unset (Gateway API default 1); 0 disables the backend
 }
 
 func emitRoute(event string, gvr schema.GroupVersionResource, u *unstructured.Unstructured, kind string) {
@@ -254,7 +254,7 @@ func parseParentRefs(u *unstructured.Unstructured) []parentRef {
 			Namespace:   UStr(m, "namespace"),
 			Name:        UStr(m, "name"),
 			SectionName: UStr(m, "sectionName"),
-			Port:        UInt32(m, "port"),
+			Port:        Int32(m, "port"),
 		})
 	}
 	return out
@@ -277,8 +277,8 @@ func collectRouteBackends(u *unstructured.Unstructured) []backendRef {
 				Kind:      UStr(m, "kind"),
 				Namespace: UStr(m, "namespace"),
 				Name:      UStr(m, "name"),
-				Port:      UInt32(m, "port"),
-				Weight:    UInt32(m, "weight"),
+				Port:      Int32(m, "port"),
+				Weight:    Int32Ptr(m, "weight"),
 			})
 		}
 	}

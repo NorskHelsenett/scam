@@ -19,7 +19,10 @@ func SplitImage(spec, imageID string) (repo, tag, digest string) {
 		id := strings.TrimPrefix(imageID, "docker-pullable://")
 		if at := strings.LastIndex(id, "@"); at >= 0 {
 			digest = id[at+1:]
-			if !strings.Contains(repo, "/") || !strings.Contains(repo, ".") {
+			// Take the resolved repo only when the spec names no registry
+			// host. A registry can only be the first path component, so
+			// a dot further down ("org/sub.team/app") says nothing.
+			if _, registry := SplitImageName(repo); registry == "" {
 				if cand := id[:at]; cand != "" {
 					repo = cand
 				}

@@ -58,6 +58,50 @@ func TestExtractTraefikHosts(t *testing.T) {
 			hosts: []string{"shared.com"},
 		},
 		{
+			name: "HostRegexp argument containing a paren group",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"spec": map[string]any{
+					"routes": []any{
+						map[string]any{"match": "HostRegexp(`^example\\.(com|org)$`)"},
+					},
+				},
+			}},
+			hosts: []string{"^example\\.(com|org)$"},
+		},
+		{
+			name: "HostSNIRegexp matcher",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"spec": map[string]any{
+					"routes": []any{
+						map[string]any{"match": "HostSNIRegexp(`^.+\\.example\\.com$`)"},
+					},
+				},
+			}},
+			hosts: []string{"^.+\\.example\\.com$"},
+		},
+		{
+			name: "Traefik v2 double-quoted arguments",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"spec": map[string]any{
+					"routes": []any{
+						map[string]any{"match": `Host("a.com", "b.com")`},
+					},
+				},
+			}},
+			hosts: []string{"a.com", "b.com"},
+		},
+		{
+			name: "HostHeader with another matcher after a paren group",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"spec": map[string]any{
+					"routes": []any{
+						map[string]any{"match": "HostRegexp(`(a|b)\\.com`) && HostHeader(`c.com`)"},
+					},
+				},
+			}},
+			hosts: []string{"(a|b)\\.com", "c.com"},
+		},
+		{
 			name: "no routes",
 			obj: &unstructured.Unstructured{Object: map[string]any{
 				"spec": map[string]any{},

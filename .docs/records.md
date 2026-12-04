@@ -216,6 +216,8 @@ All four use the same shape. `hostnames` is empty for `TCPRoute`.
 }
 ```
 
+- `weight` is omitted when the route leaves it unset (Gateway API then
+  uses 1). An explicit `"weight": 0` means the backend gets no traffic.
 - `backends` is flattened across all rules. Per-rule grouping is not
   preserved — consumers needing it can re-read the raw object, but
   typically "which services does this route send traffic to" is enough.
@@ -247,8 +249,9 @@ or `traefik.containo.us/v1alpha1` (legacy).
 
 - `hosts` is extracted by regex from the router `match` language —
   `` Host(`…`) ``, `` HostSNI(`…`) ``, `` HostHeader(`…`) ``,
-  `` HostRegexp(`…`) ``. Regex patterns are kept as-is; `spam` decides
-  what to do with them.
+  `` HostRegexp(`…`) ``, `` HostSNIRegexp(`…`) ``, with backtick or
+  (Traefik v2) double-quoted arguments. Regex patterns are kept as-is,
+  including any `(...)` groups; `spam` decides what to do with them.
 - `IngressRouteTCP` uses `HostSNI(`…`)`; `IngressRouteUDP` has no hosts.
 - `backends` only includes backends with `kind: ""` or `kind: Service`
   (Traefik-native `TraefikService` references are skipped).
