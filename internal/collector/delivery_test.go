@@ -152,7 +152,7 @@ func TestPushBackoffGrowsAndResets(t *testing.T) {
 	want := []time.Duration{
 		30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute,
 		5 * time.Minute, 5 * time.Minute, // capped at maxBackoff
-	})
+	}
 	for i, w := range want {
 		posts := spam.postCount()
 		p.tick(context.Background())
@@ -264,7 +264,7 @@ func TestOverflowReconcileWaitsForDrain(t *testing.T) {
 
 	for i := uint64(1); i <= 5; i++ {
 		writeLines(lc, rec("Container", "INITIAL", i))
-	})
+	}
 	p.tick(context.Background()) // fails: buffer not drained
 	tc.assertNotFired(t)
 
@@ -428,7 +428,7 @@ func TestServerErrorStillRetried(t *testing.T) {
 	p, _ := newTestPusher(t, spam, lc, nil)
 	for i := uint64(1); i <= 10; i++ {
 		writeLines(lc, rec("Container", "INITIAL", i))
-	})
+	}
 	p.tick(context.Background())
 	if n, _, _ := lc.Stats(); n != 10 {
 		t.Errorf("5xx must rebuffer the batch: %d records buffered, want 10", n)
