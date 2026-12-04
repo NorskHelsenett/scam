@@ -14,8 +14,13 @@ var traefikGroups = []string{"traefik.io", "traefik.containo.us"}
 var traefikGroupRank = map[string]int{"traefik.io": 2, "traefik.containo.us": 1}
 var traefikResources = []string{"ingressroutes", "ingressroutetcps", "ingressrouteudps"}
 
-var hostMatcherRe = regexp.MustCompile("(?:HostSNI|HostHeader|HostRegexp|Host)\\(([^)]*)\\)")
-var backtickedRe = regexp.MustCompile("`([^`]+)`")
+// hostMatcherRe matches a host matcher call and captures its argument list.
+// Arguments are quoted (backticks, or double quotes in Traefik v2 rules) and
+// may themselves contain ")" (a HostRegexp group such as `a\.(com|org)`), so
+// the list is matched as a run of quoted strings, not "up to the first )".
+// Longer names come first so HostSNIRegexp is not cut short as HostSNI.
+var hostMatcherRe = regexp.MustCompile("(?:HostSNIRegexp|HostSNI|HostRegexp|HostHeader|Host)\\(\\s*((?:(?:`[^`]*`|\"[^\"]*\")\\s*,?\\s*)+)\\)")
+var quotedArgRe = regexp.MustCompile("`([^`]+)`|\"([^\"]+)\"")
 
 // DiscoverTraefik returns the set of Traefik route GVRs present on the server.
 func DiscoverTraefik(disc discovery.DiscoveryInterface) []schema.GroupVersionResource {
@@ -74,6 +79,7 @@ func EmitTraefik(event string, gvr schema.GroupVersionResource, u *unstructured.
 		"namespace", u.GetNamespace(),
 		"name", u.GetName(),
 		"labels", u.GetLabels(),
+		"annotations", u.GetAnnotations(),
 		"entry_points", UStringSlice(u.Object, "spec", "entryPoints"),
 		"hosts", ExtractTraefikHosts(u),
 		"tls_secret", UStr(u.Object, "spec", "tls", "secretName"),
@@ -95,8 +101,8 @@ func ExtractTraefikHosts(u *unstructured.Unstructured) []string {
 			continue
 		}
 		for _, call := range hostMatcherRe.FindAllStringSubmatch(match, -1) {
-			for _, m := range backtickedRe.FindAllStringSubmatch(call[1], -1) {
-				h := m[1]
+			for _, m := range quotedArgRe.FindAllStringSubmatch(call[1], -1) {
+				h := m[1] + m[2]
 				if _, dup := seen[h]; dup {
 					continue
 				}

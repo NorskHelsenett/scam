@@ -24,7 +24,7 @@ rules:
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["networking.k8s.io"]
-    resources: ["ingresses", "ingressclasses"]
+    resources: ["ingresses", "ingressclasses", "networkpolicies"]
     verbs: ["get", "list", "watch"]
   # Permissions for Gateway API resources are declared proactively. If the
   # CRDs aren't installed, the agent's discovery probe skips the watchers
@@ -37,6 +37,7 @@ rules:
       - grpcroutes
       - tlsroutes
       - tcproutes
+      - backendtlspolicies
     verbs: ["get", "list", "watch"]
   # Traefik's own CRDs for HTTP/TCP/UDP routing. The agent probes for the
   # current "traefik.io" and legacy "traefik.containo.us" groups.
@@ -45,6 +46,21 @@ rules:
       - ingressroutes
       - ingressroutetcps
       - ingressrouteudps
+    verbs: ["get", "list", "watch"]
+  # Security-relevant CRDs, watched only when installed (see policyCRDs
+  # in internal/collector/policycrd.go): network policy engines, AVI
+  # (AKO) WAF/ACL rules, Envoy Gateway security and client policies.
+  - apiGroups: ["crd.antrea.io"]
+    resources: ["networkpolicies", "clusternetworkpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies", "ciliumclusterwidenetworkpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["ako.vmware.com"]
+    resources: ["hostrules", "httprules", "l4rules"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.envoyproxy.io"]
+    resources: ["securitypolicies", "clienttrafficpolicies"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

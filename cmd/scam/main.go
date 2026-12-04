@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -27,6 +29,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
+	netinformers "k8s.io/client-go/informers/networking/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -61,6 +64,14 @@ func main() {
 	// CALLCENTER_URL is resolved after cluster identity detection so
 	// the push loop can be started with the fully-configured logger.
 	callcenterURL := strings.TrimSpace(os.Getenv("CALLCENTER_URL"))
+	// A malformed endpoint is a config error to fail on at boot, not
+	// something to retry against forever.
+	for name, raw := range map[string]string{"CALLCENTER_URL": callcenterURL, envRorAPIEndpoint: rorEndpoint()} {
+		if err := validateEndpointURL(raw); err != nil {
+			collector.Log.Error("invalid endpoint configuration", "env", name, "err", err)
+			os.Exit(1)
+		}
+	}
 
 	cfg, err := loadConfig(kubeconfig)
 	if err != nil {
@@ -78,24 +89,37 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Created before identity resolution so a SIGTERM while the
+	// kube-system lookup is still retrying ends the process cleanly.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	// ---- cluster identity --------------------------------------------------
 	// See resolveCluster* helpers below for per-field priority.
 	var ror rorIdentity
 	if endpoint := rorEndpoint(); endpoint != "" {
 		if apikey := resolveRorApiKey(clientset); apikey != "" {
-			ror = fetchRorIdentity(endpoint, apikey)
+			ror, _ = fetchRorIdentity(endpoint, apikey)
 		}
 	}
 
 	clusterName := resolveClusterName(ror.Name)
 	clusterID := resolveClusterID(func() string {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if ns, err := clientset.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{}); err == nil {
-			return string(ns.UID)
-		}
-		return ""
+		return retryClusterID(ctx, func(ctx context.Context) (string, error) {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			ns, err := clientset.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
+			if err != nil {
+				return "", err
+			}
+			return string(ns.UID), nil
+		}, sleepCtx)
 	})
+	if clusterID == "" {
+		// Only reachable when ctx ended mid-retry: a normal termination.
+		collector.Log.Info("shutdown before cluster_id resolved")
+		return
+	}
 	environment := resolveEnvironment(ror.Environment)
 
 	// LineCapture + JSON handler get installed here when CALLCENTER_URL is
@@ -117,7 +141,9 @@ func main() {
 	collector.Log = slog.New(collector.WithClusterAttrs(slog.NewJSONHandler(logDst, logOpts)))
 	collector.LogLocal = collector.Log
 	if pushCapture != nil {
-		collector.LogLocal = slog.New(collector.WithClusterAttrs(slog.NewJSONHandler(os.Stdout, logOpts)))
+		// Same stdout lock as the capture, so a LogLocal line can't
+		// interleave with a large record being written.
+		collector.LogLocal = slog.New(collector.WithClusterAttrs(slog.NewJSONHandler(pushCapture.Direct(), logOpts)))
 	}
 	collector.SetClusterAttrs(clusterAttrSet(clusterName, clusterID, environment, ror))
 
@@ -134,9 +160,6 @@ func main() {
 		collector.Log.Error("build discovery client", "err", err)
 		os.Exit(1)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	// Re-resolve the ROR identity in the background so a binding that
 	// appears (or is renamed) after boot reaches the emitted records
@@ -197,6 +220,29 @@ func main() {
 		collector.EmitIngressDelete,
 	)
 
+	nsInf := factory.Core().V1().Namespaces()
+	_ = nsInf.Informer().SetTransform(collector.TrimNamespace)
+	collector.OnEvents(nsInf.Informer(), &synced,
+		func(event string, ns, _ *corev1.Namespace) { collector.EmitNamespace(event, ns) },
+		collector.EmitNamespaceDelete,
+	)
+
+	// NetworkPolicy needs a ClusterRole rule added in 0.4.0: probe first
+	// so a deployment still on the old RBAC skips it instead of hanging
+	// in WaitForCacheSync.
+	var npInf netinformers.NetworkPolicyInformer
+	npGVR := networkingv1.SchemeGroupVersion.WithResource("networkpolicies")
+	if err := collector.ListAllowed(ctx, dynClient, npGVR); err != nil {
+		collector.Log.Warn("cannot list networkpolicies; skipping (update the ClusterRole)", "err", err)
+	} else {
+		npInf = factory.Networking().V1().NetworkPolicies()
+		_ = npInf.Informer().SetTransform(collector.TrimNetworkPolicy)
+		collector.OnEvents(npInf.Informer(), &synced,
+			func(event string, np, _ *networkingv1.NetworkPolicy) { collector.EmitNetworkPolicy(event, np) },
+			collector.EmitNetworkPolicyDelete,
+		)
+	}
+
 	icInf := factory.Networking().V1().IngressClasses()
 	_ = icInf.Informer().SetTransform(collector.TrimMeta)
 	collector.OnEvents(icInf.Informer(), &synced,
@@ -211,8 +257,10 @@ func main() {
 	gwInformers := map[string]cache.SharedIndexInformer{}
 	trGVRs := collector.DiscoverTraefik(discClient)
 	trInformers := map[string]cache.SharedIndexInformer{}
+	policyCRDs := collector.DiscoverPolicyCRDs(discClient)
+	var policySnaps []collector.PolicySnapshot
 
-	if len(gwGVRs) > 0 || len(trGVRs) > 0 {
+	if len(gwGVRs) > 0 || len(trGVRs) > 0 || len(policyCRDs) > 0 {
 		dynFactory = dynamicinformer.NewDynamicSharedInformerFactory(dynClient, 0)
 	}
 	if len(gwGVRs) > 0 {
@@ -257,6 +305,25 @@ func main() {
 	} else {
 		collector.Log.Info("traefik CRDs not installed; skipping")
 	}
+	for _, p := range policyCRDs {
+		if err := collector.ListAllowed(ctx, dynClient, p.GVR); err != nil {
+			collector.Log.Warn("cannot list policy CRD; skipping (update the ClusterRole)",
+				"kind", p.Kind, "resource", p.GVR.String(), "err", err)
+			continue
+		}
+		inf := dynFactory.ForResource(p.GVR).Informer()
+		_ = inf.SetTransform(collector.TrimPolicyCRD)
+		collector.OnEvents(inf, &synced,
+			func(event string, u, _ *unstructured.Unstructured) { collector.EmitPolicyCRD(event, p, u) },
+			func(u *unstructured.Unstructured) { collector.EmitPolicyCRDDelete(p, u) },
+		)
+		policySnaps = append(policySnaps, collector.PolicySnapshot{Policy: p, Inf: inf})
+	}
+	if len(policySnaps) > 0 {
+		collector.Log.Info("policy CRDs watched", "count", len(policySnaps), "detected", collector.PolicyKinds(policyCRDs))
+	} else {
+		collector.Log.Info("no policy CRDs installed; skipping")
+	}
 
 	// ---- start + wait for sync -----------------------------------------
 	factory.Start(ctx.Done())
@@ -275,6 +342,13 @@ func main() {
 		esInf.Informer().HasSynced,
 		ingInf.Informer().HasSynced,
 		icInf.Informer().HasSynced,
+		nsInf.Informer().HasSynced,
+	}
+	if npInf != nil {
+		syncs = append(syncs, npInf.Informer().HasSynced)
+	}
+	for _, ps := range policySnaps {
+		syncs = append(syncs, ps.Inf.HasSynced)
 	}
 	for _, inf := range gwInformers {
 		syncs = append(syncs, inf.HasSynced)
@@ -283,6 +357,12 @@ func main() {
 		syncs = append(syncs, inf.HasSynced)
 	}
 	if !cache.WaitForCacheSync(ctx.Done(), syncs...) {
+		if ctx.Err() != nil {
+			// SIGTERM/SIGINT during sync is a normal termination, not a
+			// failure: exit 0 so it isn't counted as a crash.
+			collector.Log.Info("shutdown during cache sync")
+			return
+		}
 		collector.Log.Error("cache sync aborted")
 		os.Exit(1)
 	}
@@ -297,8 +377,11 @@ func main() {
 		EndpointSlices: esInf,
 		Ingresses:      ingInf,
 		IngressClasses: icInf,
+		Namespaces:     nsInf,
+		NetPolicies:    npInf,
 		GatewayAPI:     collector.BuildDynamicSnapshots(gwGVRs, gwInformers),
 		Traefik:        collector.BuildDynamicSnapshots(trGVRs, trInformers),
+		Policies:       policySnaps,
 	}
 	// Open the live-event gate before emitting the initial snapshot, not
 	// after: an event landing while the snapshot is being written is then
@@ -306,23 +389,108 @@ func main() {
 	// state) instead of being dropped until the next reconcile. The
 	// periodic reconcile snapshot has always interleaved with live events
 	// the same way.
+	//
+	// PushLoop starts before the init snapshot, not after: a large
+	// cluster's snapshot is bigger than the push buffer, so it has to
+	// drain while being written. SnapshotPace makes the snapshot wait
+	// for the loop to catch up (bounded; see LineCapture.WaitForRoom).
+	// The ACK-mismatch trigger reconciles against the now-synced caches,
+	// covering every tracked kind.
+	var pushDone chan struct{}
+	if pushCapture != nil {
+		collector.SnapshotPace = func(deadline time.Time) bool {
+			return pushCapture.WaitForRoom(ctx, deadline)
+		}
+		pushDone = make(chan struct{})
+		go func() {
+			defer close(pushDone)
+			collector.PushLoop(ctx, pushEndpoint, pushCapture, collector.ReconcileTrigger(rs))
+		}()
+	}
+
 	synced.Store(true)
 	collector.EmitFullSnapshot(rs, "init")
 	collector.Log.Info("streaming events")
 	go collector.SnapshotLoop(ctx, rs)
 
-	// PushLoop starts here so the ACK-mismatch trigger can fire a
-	// reconcile snapshot against the (now-synced) informer caches —
-	// covers every tracked kind via EmitFullSnapshot, not just
-	// Containers.
-	if pushCapture != nil {
-		go collector.PushLoop(ctx, pushEndpoint, pushCapture, func() {
-			collector.EmitFullSnapshot(rs, "reconcile")
-		})
-	}
-
 	<-ctx.Done()
 	collector.Log.Info("shutdown")
+	if pushDone != nil {
+		// Let the push loop's final flush finish; returning from main
+		// would kill it mid-request. It bounds itself by
+		// ShutdownFlushTimeout; the extra second covers the handoff.
+		select {
+		case <-pushDone:
+		case <-time.After(collector.ShutdownFlushTimeout + time.Second):
+			collector.LogLocal.Warn("shutdown: push flush did not finish in time")
+		}
+	}
+}
+
+// validateEndpointURL accepts an empty value (feature disabled) or an
+// absolute http(s) URL with a host. Plain http is allowed: in-cluster
+// SPAM and ROR endpoints are commonly reached over http.
+func validateEndpointURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("scheme must be http or https, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return errors.New("missing host")
+	}
+	return nil
+}
+
+const (
+	clusterIDRetryMin = 1 * time.Second
+	clusterIDRetryMax = 1 * time.Minute
+)
+
+// retryClusterID calls fetch until it yields the kube-system UID,
+// backing off from clusterIDRetryMin to clusterIDRetryMax and logging
+// every failure. cluster_id is the join key on every record and the
+// heartbeat session key, so running without it is not an option; a
+// transient API error at boot must not leave it empty for the life of
+// the process. Returns "" only when ctx ends first. wait sleeps for d
+// and reports false if ctx ended.
+func retryClusterID(ctx context.Context, fetch func(context.Context) (string, error), wait func(context.Context, time.Duration) bool) string {
+	delay := clusterIDRetryMin
+	for attempt := 1; ; attempt++ {
+		uid, err := fetch(ctx)
+		if err == nil && uid != "" {
+			if attempt > 1 {
+				collector.Log.Info("cluster_id resolved", "attempts", attempt)
+			}
+			return uid
+		}
+		if err == nil {
+			err = errors.New("kube-system namespace has no uid")
+		}
+		collector.Log.Warn("cluster_id: kube-system lookup failed, retrying",
+			"attempt", attempt, "retry_in", delay, "err", err)
+		if !wait(ctx, delay) {
+			return ""
+		}
+		delay = min(delay*2, clusterIDRetryMax)
+	}
+}
+
+// sleepCtx waits d, returning false if ctx ends first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // rorSlug is included as a separate banner line (when non-empty) so an

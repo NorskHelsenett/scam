@@ -1,0 +1,37 @@
+name: Test
+
+# vet, gofmt and the test suite under the race detector. Runs on every PR
+# (stacked ones included, whatever the base branch) and on main.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Debian-based image: -race needs cgo and a C toolchain, which the
+    # alpine image used for the release build doesn't ship.
+    container: golang:1.27.4-trixie
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on: $unformatted"
+            gofmt -d .
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race -count=1 ./...

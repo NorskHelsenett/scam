@@ -67,6 +67,7 @@ func EmitIngress(event string, i *networkingv1.Ingress) {
 		"namespace", i.Namespace,
 		"name", i.Name,
 		"labels", i.Labels,
+		"annotations", i.Annotations,
 		"ingress_class", class,
 		"rules", rules,
 		"tls", tls,
