@@ -143,10 +143,9 @@ type PolicySnapshot struct {
 }
 
 func EmitPolicyCRDSnapshot(ps PolicySnapshot, snapshotID string) {
-	list := UnstructuredList(ps.Inf)
-	DumpSorted(ps.Policy.Kind, list, LessUnstructured,
-		func(u *unstructured.Unstructured) int { EmitPolicyCRD("INITIAL", ps.Policy, u); return 1 })
-	emitSnapshotKeys(snapshotID, ps.Policy.Kind, uidKeys(list))
+	snapshotKind(snapshotID, ps.Policy.Kind, ps.Policy.Kind, ps.Inf.GetIndexer(), LessUnstructured,
+		func(u *unstructured.Unstructured) int { EmitPolicyCRD("INITIAL", ps.Policy, u); return 1 },
+		uidKeys[*unstructured.Unstructured])
 }
 
 // ListAllowed probes whether the agent may list gvr, with a one-item

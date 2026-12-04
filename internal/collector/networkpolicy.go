@@ -2,7 +2,6 @@ package collector
 
 import (
 	networkingv1 "k8s.io/api/networking/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	netinformers "k8s.io/client-go/informers/networking/v1"
 )
 
@@ -71,15 +70,10 @@ func EmitNetworkPolicyDelete(np *networkingv1.NetworkPolicy) {
 }
 
 func EmitNetworkPolicySnapshot(inf netinformers.NetworkPolicyInformer, snapshotID string) {
-	list, err := inf.Lister().List(labels.Everything())
-	if err != nil {
-		Log.Error("snapshot: list networkpolicies", "err", err)
-		return
-	}
-	DumpSorted("NetworkPolicy", list,
+	snapshotKind(snapshotID, "NetworkPolicy", "NetworkPolicy", inf.Informer().GetIndexer(),
 		func(a, b *networkingv1.NetworkPolicy) bool {
 			return nsNameLess(a.Namespace, a.Name, b.Namespace, b.Name)
 		},
-		func(np *networkingv1.NetworkPolicy) int { EmitNetworkPolicy("INITIAL", np); return 1 })
-	emitSnapshotKeys(snapshotID, "NetworkPolicy", uidKeys(list))
+		func(np *networkingv1.NetworkPolicy) int { EmitNetworkPolicy("INITIAL", np); return 1 },
+		uidKeys[*networkingv1.NetworkPolicy])
 }

@@ -17,7 +17,6 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	discoveryinformers "k8s.io/client-go/informers/discovery/v1"
@@ -235,69 +234,47 @@ func uidKeys[T metav1.Object](list []T) []string {
 }
 
 func EmitServiceSnapshot(inf coreinformers.ServiceInformer, snapshotID string) {
-	list, err := inf.Lister().List(labels.Everything())
-	if err != nil {
-		Log.Error("snapshot: list services", "err", err)
-		return
-	}
-	DumpSorted("Service", list,
+	snapshotKind(snapshotID, "Service", "Service", inf.Informer().GetIndexer(),
 		func(a, b *corev1.Service) bool { return nsNameLess(a.Namespace, a.Name, b.Namespace, b.Name) },
-		func(s *corev1.Service) int { EmitService("INITIAL", s); return 1 })
-	emitSnapshotKeys(snapshotID, "Service", uidKeys(list))
+		func(s *corev1.Service) int { EmitService("INITIAL", s); return 1 },
+		uidKeys[*corev1.Service])
 }
 
 func EmitEndpointSliceSnapshot(inf discoveryinformers.EndpointSliceInformer, snapshotID string) {
-	list, err := inf.Lister().List(labels.Everything())
-	if err != nil {
-		Log.Error("snapshot: list endpointslices", "err", err)
-		return
-	}
-	DumpSorted("EndpointSlice", list,
+	snapshotKind(snapshotID, "EndpointSlice", "EndpointSlice", inf.Informer().GetIndexer(),
 		func(a, b *discoveryv1.EndpointSlice) bool {
 			return nsNameLess(a.Namespace, a.Name, b.Namespace, b.Name)
 		},
-		func(es *discoveryv1.EndpointSlice) int { EmitEndpointSlice("INITIAL", es); return 1 })
-	emitSnapshotKeys(snapshotID, "EndpointSlice", uidKeys(list))
+		func(es *discoveryv1.EndpointSlice) int { EmitEndpointSlice("INITIAL", es); return 1 },
+		uidKeys[*discoveryv1.EndpointSlice])
 }
 
 func EmitIngressSnapshot(inf netinformers.IngressInformer, snapshotID string) {
-	list, err := inf.Lister().List(labels.Everything())
-	if err != nil {
-		Log.Error("snapshot: list ingresses", "err", err)
-		return
-	}
-	DumpSorted("Ingress", list,
+	snapshotKind(snapshotID, "Ingress", "Ingress", inf.Informer().GetIndexer(),
 		func(a, b *networkingv1.Ingress) bool { return nsNameLess(a.Namespace, a.Name, b.Namespace, b.Name) },
-		func(i *networkingv1.Ingress) int { EmitIngress("INITIAL", i); return 1 })
-	emitSnapshotKeys(snapshotID, "Ingress", uidKeys(list))
+		func(i *networkingv1.Ingress) int { EmitIngress("INITIAL", i); return 1 },
+		uidKeys[*networkingv1.Ingress])
 }
 
 func EmitIngressClassSnapshot(inf netinformers.IngressClassInformer, snapshotID string) {
-	list, err := inf.Lister().List(labels.Everything())
-	if err != nil {
-		Log.Error("snapshot: list ingressclasses", "err", err)
-		return
-	}
-	DumpSorted("IngressClass", list,
+	snapshotKind(snapshotID, "IngressClass", "IngressClass", inf.Informer().GetIndexer(),
 		func(a, b *networkingv1.IngressClass) bool { return a.Name < b.Name },
-		func(ic *networkingv1.IngressClass) int { EmitIngressClass("INITIAL", ic); return 1 })
-	emitSnapshotKeys(snapshotID, "IngressClass", uidKeys(list))
+		func(ic *networkingv1.IngressClass) int { EmitIngressClass("INITIAL", ic); return 1 },
+		uidKeys[*networkingv1.IngressClass])
 }
 
 func EmitGatewayAPISnapshot(gvr schema.GroupVersionResource, inf cache.SharedIndexInformer, snapshotID string) {
-	list := UnstructuredList(inf)
 	kind := kindFromResource(gvr.Resource)
-	DumpSorted(kind, list, LessUnstructured,
-		func(u *unstructured.Unstructured) int { EmitGatewayAPI("INITIAL", gvr, u); return 1 })
-	emitSnapshotKeys(snapshotID, kind, uidKeys(list))
+	snapshotKind(snapshotID, kind, kind, inf.GetIndexer(), LessUnstructured,
+		func(u *unstructured.Unstructured) int { EmitGatewayAPI("INITIAL", gvr, u); return 1 },
+		uidKeys[*unstructured.Unstructured])
 }
 
 func EmitTraefikSnapshot(gvr schema.GroupVersionResource, inf cache.SharedIndexInformer, snapshotID string) {
-	list := UnstructuredList(inf)
 	kind := traefikKindFromResource(gvr.Resource)
-	DumpSorted(kind, list, LessUnstructured,
-		func(u *unstructured.Unstructured) int { EmitTraefik("INITIAL", gvr, u); return 1 })
-	emitSnapshotKeys(snapshotID, kind, uidKeys(list))
+	snapshotKind(snapshotID, kind, kind, inf.GetIndexer(), LessUnstructured,
+		func(u *unstructured.Unstructured) int { EmitTraefik("INITIAL", gvr, u); return 1 },
+		uidKeys[*unstructured.Unstructured])
 }
 
 func emitSnapshotKeys(snapshotID, targetKind string, keys []string) {

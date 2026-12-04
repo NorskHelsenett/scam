@@ -37,6 +37,13 @@ create tags by hand.
 - A ROR refresh whose `/v1/clusters` lookup fails no longer blanks the
   cluster name and environment: for the same cluster UID, the previous
   values are kept.
+- A paced snapshot no longer works from a stale list. Each object is
+  re-read from the informer cache just before its INITIAL is written:
+  one deleted (or recreated with a new UID) in the meantime is skipped,
+  and an updated one is sent as it is now. The SNAPSHOT key list is taken
+  from a fresh read after the INITIALs, so objects added meanwhile (already
+  sent as live ADDs) are not tombstoned. A deleted object can no longer be
+  resurrected by an INITIAL arriving after its DELETE.
 - `snapshot_type: "init"` is sent at most once per process. Every other
   snapshot, including the overflow reconcile, is `"reconcile"`, which SPAM
   relies on to reset its ACK watermark only on a real restart.
