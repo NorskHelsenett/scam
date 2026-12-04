@@ -40,6 +40,16 @@ type healthReport struct {
 	CPUSecondsTotal float64 `json:"cpu_seconds_total,omitempty"`
 	NumGC           uint32  `json:"num_gc"`
 	GCPauseMsTotal  float64 `json:"gc_pause_ms_total"`
+
+	// Delivery health of the record push path (0.4.1, additive). Lets
+	// the fleet view tell a quiet cluster from one whose records are
+	// piling up or being lost.
+	PushBufferRecords       int    `json:"push_buffer_records"`
+	PushBufferBytes         int    `json:"push_buffer_bytes"`
+	PushDroppedTotal        uint64 `json:"push_dropped_total"`
+	PushRejectedTotal       uint64 `json:"push_rejected_total"`
+	PushConsecutiveFailures int64  `json:"push_consecutive_failures"`
+	LastPushSuccessUnix     int64  `json:"last_push_success_unix,omitempty"`
 }
 
 // buildHeartbeatBody collects current self-metrics and marshals the
@@ -64,6 +74,12 @@ func buildHeartbeatBody(clusterID, version, commit string) ([]byte, error) {
 		GCPauseMsTotal: float64(ms.PauseTotalNs) / 1e6,
 	}
 	r.RSSBytes, r.CPUSecondsTotal = procSelfStats()
+	if c := deliveryStats.capture.Load(); c != nil {
+		r.PushBufferRecords, r.PushBufferBytes, r.PushDroppedTotal = c.Stats()
+	}
+	r.PushRejectedTotal = deliveryStats.poisonedTotal.Load()
+	r.PushConsecutiveFailures = deliveryStats.consecutiveFailures.Load()
+	r.LastPushSuccessUnix = deliveryStats.lastSuccessUnix.Load()
 	return json.Marshal(r)
 }
 

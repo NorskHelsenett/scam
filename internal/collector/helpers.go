@@ -2,7 +2,6 @@ package collector
 
 import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/client-go/tools/cache"
 )
 
 // nsNameLess orders by namespace, then name — the usual sort for namespaced
@@ -12,19 +11,6 @@ func nsNameLess(ns1, n1, ns2, n2 string) bool {
 		return ns1 < ns2
 	}
 	return n1 < n2
-}
-
-// UnstructuredList converts the informer's typed-any cache snapshot into a
-// concrete slice for sort + iterate in DumpSorted.
-func UnstructuredList(inf interface{ GetIndexer() cache.Indexer }) []*unstructured.Unstructured {
-	objs := inf.GetIndexer().List()
-	out := make([]*unstructured.Unstructured, 0, len(objs))
-	for _, o := range objs {
-		if u, ok := o.(*unstructured.Unstructured); ok {
-			out = append(out, u)
-		}
-	}
-	return out
 }
 
 func LessUnstructured(a, b *unstructured.Unstructured) bool {

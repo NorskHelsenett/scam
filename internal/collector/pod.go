@@ -2,7 +2,6 @@ package collector
 
 import (
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 )
 
@@ -11,19 +10,20 @@ import (
 // key list. The snapshotID groups it with the SNAPSHOT_BEGIN/_END
 // envelope emitted by EmitFullSnapshot.
 func EmitContainerSnapshot(inf coreinformers.PodInformer, snapshotID string) {
-	pods, err := inf.Lister().List(labels.Everything())
-	if err != nil {
-		Log.Error("snapshot: list pods", "err", err)
-		return
-	}
-	DumpSorted("Pod", pods, lessPod, func(p *corev1.Pod) int { return EmitPod("INITIAL", p, nil) })
-	keys := make([]string, 0)
+	snapshotKind(snapshotID, "Pod", "Container", inf.Informer().GetIndexer(), lessPod,
+		func(p *corev1.Pod) int { return EmitPod("INITIAL", p, nil) },
+		containerKeys)
+}
+
+// containerKeys is the Container SNAPSHOT key list: pod_uid/container.
+func containerKeys(pods []*corev1.Pod) []string {
+	keys := make([]string, 0, len(pods))
 	for _, p := range pods {
 		for _, c := range collectContainers(p) {
 			keys = append(keys, string(p.UID)+"/"+c.name)
 		}
 	}
-	emitSnapshotKeys(snapshotID, "Container", keys)
+	return keys
 }
 
 func lessPod(a, b *corev1.Pod) bool {

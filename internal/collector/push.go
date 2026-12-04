@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,64 +20,22 @@ const (
 	heartbeatTimeout         = 3 * time.Second
 	heartbeatReminderAfter   = 1 * time.Hour
 	maxBackoff               = 5 * time.Minute
-	maxBufferSize            = 10_000
 	pushBatchLimit           = 2_000
 	// pushBatchMaxBytes keeps one push body well under SPAM's 10 MiB
 	// request cap. Records now carry verbatim policy CRD specs (Antrea,
 	// Cilium), which can be large, so the record count alone no longer
 	// bounds the body size.
 	pushBatchMaxBytes = 4 << 20
-	// shutdownFlushTimeout bounds the final best-effort flush on
+	// ShutdownFlushTimeout bounds the final best-effort flush on
 	// shutdown. Without it, an unreachable SPAM holds the process for
 	// the full 30s client timeout per batch (up to 5 batches), eating
 	// the pod's termination grace.
-	shutdownFlushTimeout = 10 * time.Second
+	ShutdownFlushTimeout = 10 * time.Second
 	// snapshotCooldown caps how often an ACK-mismatch triggers a
 	// reconcile snapshot. Without it, a persistent SPAM-side gap
 	// (e.g. broken persistence) would fire a snapshot every push tick.
 	snapshotCooldown = 5 * time.Minute
 )
-
-// LineCapture is an io.Writer that always writes to stdout and additionally
-// buffers each JSON line for periodic push to SPAM.
-type LineCapture struct {
-	Stdout io.Writer
-	mu     sync.Mutex
-	buf    []json.RawMessage
-}
-
-func (lc *LineCapture) Write(p []byte) (int, error) {
-	n, err := lc.Stdout.Write(p)
-	trimmed := bytes.TrimSpace(p)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
-		lc.mu.Lock()
-		if len(lc.buf) >= maxBufferSize {
-			drop := len(lc.buf) - maxBufferSize + 1
-			lc.buf = lc.buf[drop:]
-		}
-		lc.buf = append(lc.buf, json.RawMessage(append([]byte(nil), trimmed...)))
-		lc.mu.Unlock()
-	}
-	return n, err
-}
-
-func (lc *LineCapture) Flush() []json.RawMessage {
-	lc.mu.Lock()
-	lines := lc.buf
-	lc.buf = nil
-	lc.mu.Unlock()
-	return lines
-}
-
-// Rebuffer puts unsent records back for retry on the next tick.
-func (lc *LineCapture) Rebuffer(records []json.RawMessage) {
-	lc.mu.Lock()
-	lc.buf = append(records, lc.buf...)
-	if len(lc.buf) > maxBufferSize {
-		lc.buf = lc.buf[len(lc.buf)-maxBufferSize:]
-	}
-	lc.mu.Unlock()
-}
 
 // pushAck is the SPAM response body. last_seen_event_id is the highest
 // event_id SPAM has persisted for this cluster; the push loop compares
@@ -89,64 +47,178 @@ type pushAck struct {
 	LastSeenEventID uint64 `json:"last_seen_event_id"`
 }
 
+// pushResult classifies one POST.
+type pushResult int
+
+const (
+	pushOK pushResult = iota
+	// pushRetry: transport error or a status worth retrying (5xx, 429,
+	// anything unexpected). The batch is rebuffered and the loop backs off.
+	pushRetry
+	// pushRejected: 400 or 413. SPAM refuses this body and will refuse
+	// it again, so retrying would block the queue forever. The batch is
+	// bisected to isolate the bad record, which is then dropped.
+	pushRejected
+)
+
+// deliveryStats is read by the heartbeat (see health.go). Written only
+// by the push loop; atomics because the heartbeat runs elsewhere.
+var deliveryStats struct {
+	capture             atomic.Pointer[LineCapture]
+	consecutiveFailures atomic.Int64
+	lastSuccessUnix     atomic.Int64
+	poisonedTotal       atomic.Uint64
+}
+
+// pusher is the push loop's state. One tick is one call to tick, so the
+// loop can be driven step by step with a fake clock in tests.
+type pusher struct {
+	endpoint string
+	client   *http.Client
+	cap      *LineCapture
+	// trigger fires a reconcile snapshot. It is called on its own
+	// goroutine: a snapshot paces itself on this loop draining the
+	// buffer, so running it inline would stall both. May be nil.
+	trigger  func()
+	now      func() time.Time
+	cooldown time.Duration
+
+	level             time.Duration // current backoff; 0 = healthy
+	retryAt           time.Time     // no push before this
+	lastPushedEventID uint64
+	lastSnapshotAt    time.Time
+	needReconcile     bool // records were dropped; reconcile once drained
+}
+
+func newPusher(endpoint string, cap *LineCapture, trigger func()) *pusher {
+	return &pusher{
+		endpoint: endpoint,
+		client:   &http.Client{Timeout: 30 * time.Second},
+		cap:      cap,
+		trigger:  trigger,
+		now:      time.Now,
+		cooldown: snapshotCooldown,
+	}
+}
+
 // PushLoop periodically flushes captured records to the SPAM callcenter
 // endpoint, advances the local "last pushed" event_id after each
 // success, and fires triggerSnapshot when SPAM's reported last_seen
 // drifts from our last_pushed (with snapshotCooldown to avoid loops).
 // triggerSnapshot may be nil; when it is, the ACK path is disabled.
+//
+// Besides the PushInterval ticker, a full batch in the buffer wakes the
+// loop at once (LineCapture.Kick), so a snapshot burst drains while it
+// is being written.
+//
+// On ctx cancellation it makes one last flush, bounded by
+// ShutdownFlushTimeout, and returns; callers wait for it to return
+// before exiting the process.
 func PushLoop(ctx context.Context, endpoint string, cap *LineCapture, triggerSnapshot func()) {
-	client := &http.Client{Timeout: 30 * time.Second}
+	p := newPusher(endpoint, cap, triggerSnapshot)
+	deliveryStats.capture.Store(cap)
 	ticker := time.NewTicker(PushInterval)
 	defer ticker.Stop()
-
-	var (
-		backoff           time.Duration
-		lastPushedEventID uint64
-		lastSnapshotAt    time.Time
-	)
+	kick := cap.Kick()
 
 	for {
 		select {
 		case <-ctx.Done():
-			flushCtx, cancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
-			_, _, _ = pushAll(flushCtx, client, endpoint, cap.Flush())
-			cancel()
+			p.finalFlush()
 			return
 		case <-ticker.C:
-			if backoff > 0 {
-				backoff -= PushInterval
-				if backoff > 0 {
-					continue
-				}
-				backoff = 0
-			}
-			records := cap.Flush()
-			if len(records) == 0 {
-				continue
-			}
-			lastSeen, unsent, ok := pushAll(ctx, client, endpoint, records)
-			if !ok {
-				cap.Rebuffer(unsent)
-				backoff = NextBackoff(backoff)
-				// LogLocal: buffering this warning would queue the push
-				// loop's own failure reports for redelivery to SPAM.
-				LogLocal.Warn("push failed, backing off", "retry_in", backoff, "endpoint", endpoint)
-				continue
-			}
-			if batchHigh := scanMaxEventID(records); batchHigh > lastPushedEventID {
-				lastPushedEventID = batchHigh
-			}
-			if triggerSnapshot != nil && lastSeen != 0 &&
-				lastSeen != lastPushedEventID &&
-				time.Since(lastSnapshotAt) >= snapshotCooldown {
-				Log.Info("snapshot: ACK mismatch, firing reconcile",
-					"last_pushed", lastPushedEventID,
-					"spam_last_seen", lastSeen)
-				triggerSnapshot()
-				lastSnapshotAt = time.Now()
-			}
+		case <-kick:
 		}
+		p.tick(ctx)
 	}
+}
+
+func (p *pusher) finalFlush() {
+	flushCtx, cancel := context.WithTimeout(context.Background(), ShutdownFlushTimeout)
+	defer cancel()
+	records := p.cap.Flush()
+	if len(records) == 0 {
+		return
+	}
+	if _, unsent, ok := p.pushAll(flushCtx, records); !ok {
+		LogLocal.Warn("push: shutdown flush incomplete", "unsent", len(unsent))
+	}
+}
+
+// tick is one push attempt: honour the backoff, account for drops,
+// push everything buffered, then run the ACK and drop-recovery checks.
+func (p *pusher) tick(ctx context.Context) {
+	now := p.now()
+	if now.Before(p.retryAt) {
+		return
+	}
+	if n := p.cap.TakeDropped(); n > 0 {
+		// LogLocal: buffering this warning would queue the push loop's
+		// own reports for redelivery to SPAM.
+		LogLocal.Warn("push buffer overflow: oldest records dropped; reconcile snapshot scheduled",
+			"dropped", n)
+		p.needReconcile = true
+	}
+	records := p.cap.Flush()
+	if len(records) == 0 {
+		p.maybeReconcileAfterDrop(now)
+		return
+	}
+	lastSeen, unsent, ok := p.pushAll(ctx, records)
+	if !ok {
+		p.cap.Rebuffer(unsent)
+		p.level = NextBackoff(p.level)
+		p.retryAt = now.Add(p.level)
+		p.cap.SetStalled(true)
+		deliveryStats.consecutiveFailures.Add(1)
+		LogLocal.Warn("push failed, backing off", "retry_in", p.level, "unsent", len(unsent), "endpoint", p.endpoint)
+		return
+	}
+	if p.level > 0 {
+		LogLocal.Info("push restored", "endpoint", p.endpoint)
+	}
+	p.level = 0
+	p.retryAt = time.Time{}
+	p.cap.SetStalled(false)
+	deliveryStats.consecutiveFailures.Store(0)
+	deliveryStats.lastSuccessUnix.Store(now.Unix())
+
+	if batchHigh := scanMaxEventID(records); batchHigh > p.lastPushedEventID {
+		p.lastPushedEventID = batchHigh
+	}
+	if p.trigger != nil && lastSeen != 0 &&
+		lastSeen != p.lastPushedEventID &&
+		now.Sub(p.lastSnapshotAt) >= p.cooldown {
+		Log.Info("snapshot: ACK mismatch, firing reconcile",
+			"last_pushed", p.lastPushedEventID,
+			"spam_last_seen", lastSeen)
+		p.fire(now)
+		return
+	}
+	p.maybeReconcileAfterDrop(now)
+}
+
+// maybeReconcileAfterDrop fires the reconcile owed for dropped records
+// once the buffer is empty: firing earlier would only queue the
+// snapshot behind a backlog that may overflow again.
+func (p *pusher) maybeReconcileAfterDrop(now time.Time) {
+	if !p.needReconcile || p.trigger == nil {
+		return
+	}
+	if n, _, _ := p.cap.Stats(); n > 0 {
+		return
+	}
+	if now.Sub(p.lastSnapshotAt) < p.cooldown {
+		return
+	}
+	Log.Info("snapshot: records were dropped, firing reconcile")
+	p.fire(now)
+}
+
+func (p *pusher) fire(now time.Time) {
+	p.lastSnapshotAt = now
+	p.needReconcile = false
+	go p.trigger()
 }
 
 // scanMaxEventID returns the highest event_id field across records.
@@ -169,24 +241,66 @@ func scanMaxEventID(records []json.RawMessage) uint64 {
 	return maxID
 }
 
-// pushAll sends records in pushBatchLimit-sized batches. On failure it
-// returns the undelivered tail (the failed batch and everything after)
-// so the caller can rebuffer exactly that — batches already ACKed by
-// SPAM must not be resent.
-func pushAll(ctx context.Context, client *http.Client, endpoint string, records []json.RawMessage) (uint64, []json.RawMessage, bool) {
+// pushAll sends records in batches (see batchEnd). On a retryable
+// failure it returns the undelivered tail (the failed batch and
+// everything after) so the caller can rebuffer exactly that: batches
+// already ACKed by SPAM must not be resent.
+func (p *pusher) pushAll(ctx context.Context, records []json.RawMessage) (uint64, []json.RawMessage, bool) {
 	var lastSeen uint64
 	for len(records) > 0 {
-		batch := records[:batchEnd(records)]
-		seen, ok := push(ctx, client, endpoint, batch)
+		n := batchEnd(records)
+		seen, unsent, ok := p.sendBatch(ctx, records[:n])
+		lastSeen = max(lastSeen, seen)
 		if !ok {
-			return lastSeen, records, false
+			return lastSeen, slices.Concat(unsent, records[n:]), false
 		}
-		records = records[len(batch):]
-		if seen > lastSeen {
-			lastSeen = seen
-		}
+		records = records[n:]
 	}
 	return lastSeen, nil, true
+}
+
+// sendBatch posts one batch. A rejected (400/413) batch is split in
+// half and each half retried, down to the single record SPAM refuses,
+// which is dropped with an error log. Every good record in a rejected
+// batch is still delivered, in order.
+func (p *pusher) sendBatch(ctx context.Context, batch []json.RawMessage) (uint64, []json.RawMessage, bool) {
+	seen, res := p.post(ctx, batch)
+	switch res {
+	case pushOK:
+		return seen, nil, true
+	case pushRetry:
+		return 0, batch, false
+	}
+	if len(batch) == 1 {
+		deliveryStats.poisonedTotal.Add(1)
+		LogLocal.Error("push: SPAM rejected a record; dropping it",
+			"bytes", len(batch[0]), "record", recordSummary(batch[0]))
+		return 0, nil, true
+	}
+	mid := len(batch) / 2
+	s1, u1, ok := p.sendBatch(ctx, batch[:mid])
+	if !ok {
+		return s1, slices.Concat(u1, batch[mid:]), false
+	}
+	s2, u2, ok := p.sendBatch(ctx, batch[mid:])
+	return max(s1, s2), u2, ok
+}
+
+// recordSummary identifies a dropped record for the log without
+// copying its (possibly huge) body.
+func recordSummary(r json.RawMessage) string {
+	var id struct {
+		Msg       string `json:"msg"`
+		Kind      string `json:"kind"`
+		Namespace string `json:"namespace"`
+		Name      string `json:"name"`
+		UID       string `json:"uid"`
+		EventID   uint64 `json:"event_id"`
+	}
+	if err := json.Unmarshal(r, &id); err != nil {
+		return "unparseable"
+	}
+	return fmt.Sprintf("%s %s %s/%s uid=%s event_id=%d", id.Msg, id.Kind, id.Namespace, id.Name, id.UID, id.EventID)
 }
 
 // batchEnd returns how many leading records fit in one push: at most
@@ -206,34 +320,40 @@ func batchEnd(records []json.RawMessage) int {
 	return len(records)
 }
 
-func push(ctx context.Context, client *http.Client, endpoint string, records []json.RawMessage) (uint64, bool) {
+func (p *pusher) post(ctx context.Context, records []json.RawMessage) (uint64, pushResult) {
 	if len(records) == 0 {
-		return 0, true
+		return 0, pushOK
 	}
 	body, err := json.Marshal(records)
 	if err != nil {
+		// A RawMessage that isn't valid JSON: SPAM can't take it either.
 		LogLocal.Error("push: marshal", "err", err)
-		return 0, false
+		return 0, pushRejected
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
 	if err != nil {
 		LogLocal.Error("push: build request", "err", err)
-		return 0, false
+		return 0, pushRetry
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		LogLocal.Error("push: post", "err", err)
-		return 0, false
+		return 0, pushRetry
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		LogLocal.Warn("push: SPAM rejected batch", "status", resp.StatusCode, "records", len(records))
+		return 0, pushRejected
+	default:
 		LogLocal.Error("push: unexpected status", "status", resp.StatusCode)
-		return 0, false
+		return 0, pushRetry
 	}
 	var ack pushAck
 	_ = json.NewDecoder(resp.Body).Decode(&ack)
-	return ack.LastSeenEventID, true
+	return ack.LastSeenEventID, pushOK
 }
 
 // resolveHeartbeatInterval reads HEARTBEAT_INTERVAL (Go duration) and
