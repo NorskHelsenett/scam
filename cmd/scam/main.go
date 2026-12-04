@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
+	netinformers "k8s.io/client-go/informers/networking/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -197,6 +198,29 @@ func main() {
 		collector.EmitIngressDelete,
 	)
 
+	nsInf := factory.Core().V1().Namespaces()
+	_ = nsInf.Informer().SetTransform(collector.TrimNamespace)
+	collector.OnEvents(nsInf.Informer(), &synced,
+		func(event string, ns, _ *corev1.Namespace) { collector.EmitNamespace(event, ns) },
+		collector.EmitNamespaceDelete,
+	)
+
+	// NetworkPolicy needs a ClusterRole rule added in 0.4.0: probe first
+	// so a deployment still on the old RBAC skips it instead of hanging
+	// in WaitForCacheSync.
+	var npInf netinformers.NetworkPolicyInformer
+	npGVR := networkingv1.SchemeGroupVersion.WithResource("networkpolicies")
+	if err := collector.ListAllowed(ctx, dynClient, npGVR); err != nil {
+		collector.Log.Warn("cannot list networkpolicies; skipping (update the ClusterRole)", "err", err)
+	} else {
+		npInf = factory.Networking().V1().NetworkPolicies()
+		_ = npInf.Informer().SetTransform(collector.TrimNetworkPolicy)
+		collector.OnEvents(npInf.Informer(), &synced,
+			func(event string, np, _ *networkingv1.NetworkPolicy) { collector.EmitNetworkPolicy(event, np) },
+			collector.EmitNetworkPolicyDelete,
+		)
+	}
+
 	icInf := factory.Networking().V1().IngressClasses()
 	_ = icInf.Informer().SetTransform(collector.TrimMeta)
 	collector.OnEvents(icInf.Informer(), &synced,
@@ -211,8 +235,10 @@ func main() {
 	gwInformers := map[string]cache.SharedIndexInformer{}
 	trGVRs := collector.DiscoverTraefik(discClient)
 	trInformers := map[string]cache.SharedIndexInformer{}
+	policyCRDs := collector.DiscoverPolicyCRDs(discClient)
+	var policySnaps []collector.PolicySnapshot
 
-	if len(gwGVRs) > 0 || len(trGVRs) > 0 {
+	if len(gwGVRs) > 0 || len(trGVRs) > 0 || len(policyCRDs) > 0 {
 		dynFactory = dynamicinformer.NewDynamicSharedInformerFactory(dynClient, 0)
 	}
 	if len(gwGVRs) > 0 {
@@ -257,6 +283,25 @@ func main() {
 	} else {
 		collector.Log.Info("traefik CRDs not installed; skipping")
 	}
+	for _, p := range policyCRDs {
+		if err := collector.ListAllowed(ctx, dynClient, p.GVR); err != nil {
+			collector.Log.Warn("cannot list policy CRD; skipping (update the ClusterRole)",
+				"kind", p.Kind, "resource", p.GVR.String(), "err", err)
+			continue
+		}
+		inf := dynFactory.ForResource(p.GVR).Informer()
+		_ = inf.SetTransform(collector.TrimPolicyCRD)
+		collector.OnEvents(inf, &synced,
+			func(event string, u, _ *unstructured.Unstructured) { collector.EmitPolicyCRD(event, p, u) },
+			func(u *unstructured.Unstructured) { collector.EmitPolicyCRDDelete(p, u) },
+		)
+		policySnaps = append(policySnaps, collector.PolicySnapshot{Policy: p, Inf: inf})
+	}
+	if len(policySnaps) > 0 {
+		collector.Log.Info("policy CRDs watched", "count", len(policySnaps), "detected", collector.PolicyKinds(policyCRDs))
+	} else {
+		collector.Log.Info("no policy CRDs installed; skipping")
+	}
 
 	// ---- start + wait for sync -----------------------------------------
 	factory.Start(ctx.Done())
@@ -275,6 +320,13 @@ func main() {
 		esInf.Informer().HasSynced,
 		ingInf.Informer().HasSynced,
 		icInf.Informer().HasSynced,
+		nsInf.Informer().HasSynced,
+	}
+	if npInf != nil {
+		syncs = append(syncs, npInf.Informer().HasSynced)
+	}
+	for _, ps := range policySnaps {
+		syncs = append(syncs, ps.Inf.HasSynced)
 	}
 	for _, inf := range gwInformers {
 		syncs = append(syncs, inf.HasSynced)
@@ -297,8 +349,11 @@ func main() {
 		EndpointSlices: esInf,
 		Ingresses:      ingInf,
 		IngressClasses: icInf,
+		Namespaces:     nsInf,
+		NetPolicies:    npInf,
 		GatewayAPI:     collector.BuildDynamicSnapshots(gwGVRs, gwInformers),
 		Traefik:        collector.BuildDynamicSnapshots(trGVRs, trInformers),
+		Policies:       policySnaps,
 	}
 	// Open the live-event gate before emitting the initial snapshot, not
 	// after: an event landing while the snapshot is being written is then

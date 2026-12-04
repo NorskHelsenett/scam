@@ -1,9 +1,34 @@
 package collector
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 	"time"
 )
+
+func TestBatchEnd(t *testing.T) {
+	small := json.RawMessage(`{"i":1}`)
+	big := json.RawMessage(bytes.Repeat([]byte("x"), pushBatchMaxBytes/3))
+
+	many := make([]json.RawMessage, pushBatchLimit+5)
+	for i := range many {
+		many[i] = small
+	}
+	if got := batchEnd(many); got != pushBatchLimit {
+		t.Errorf("count cap: got %d, want %d", got, pushBatchLimit)
+	}
+	if got := batchEnd([]json.RawMessage{big, big, big, big}); got != 2 {
+		t.Errorf("byte cap: got %d, want 2", got)
+	}
+	huge := json.RawMessage(bytes.Repeat([]byte("x"), pushBatchMaxBytes+1))
+	if got := batchEnd([]json.RawMessage{huge, small}); got != 1 {
+		t.Errorf("oversized single record: got %d, want 1", got)
+	}
+	if got := batchEnd(nil); got != 0 {
+		t.Errorf("empty: got %d, want 0", got)
+	}
+}
 
 func TestNextBackoff(t *testing.T) {
 	tests := []struct {

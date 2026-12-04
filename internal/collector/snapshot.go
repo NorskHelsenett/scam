@@ -34,8 +34,11 @@ type SnapshotResources struct {
 	EndpointSlices discoveryinformers.EndpointSliceInformer
 	Ingresses      netinformers.IngressInformer
 	IngressClasses netinformers.IngressClassInformer
+	Namespaces     coreinformers.NamespaceInformer
+	NetPolicies    netinformers.NetworkPolicyInformer
 	GatewayAPI     []DynamicSnapshot
 	Traefik        []DynamicSnapshot
+	Policies       []PolicySnapshot
 }
 
 // DynamicSnapshot pairs a GVR with its informer for the unstructured
@@ -94,11 +97,20 @@ func EmitFullSnapshot(rs SnapshotResources, snapshotType string) {
 	if rs.IngressClasses != nil {
 		EmitIngressClassSnapshot(rs.IngressClasses, id)
 	}
+	if rs.Namespaces != nil {
+		EmitNamespaceSnapshot(rs.Namespaces, id)
+	}
+	if rs.NetPolicies != nil {
+		EmitNetworkPolicySnapshot(rs.NetPolicies, id)
+	}
 	for _, ds := range rs.GatewayAPI {
 		EmitGatewayAPISnapshot(ds.GVR, ds.Inf, id)
 	}
 	for _, ds := range rs.Traefik {
 		EmitTraefikSnapshot(ds.GVR, ds.Inf, id)
+	}
+	for _, ps := range rs.Policies {
+		EmitPolicyCRDSnapshot(ps, id)
 	}
 	Log.Info("SNAPSHOT_END",
 		"kind", "Snapshot",

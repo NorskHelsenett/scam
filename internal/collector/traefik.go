@@ -74,6 +74,7 @@ func EmitTraefik(event string, gvr schema.GroupVersionResource, u *unstructured.
 		"namespace", u.GetNamespace(),
 		"name", u.GetName(),
 		"labels", u.GetLabels(),
+		"annotations", u.GetAnnotations(),
 		"entry_points", UStringSlice(u.Object, "spec", "entryPoints"),
 		"hosts", ExtractTraefikHosts(u),
 		"tls_secret", UStr(u.Object, "spec", "tls", "secretName"),

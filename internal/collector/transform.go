@@ -17,11 +17,22 @@ func TrimPod(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	p.Annotations = nil
+	p.Annotations = FilterPodAnnotations(p.Annotations)
 	p.ManagedFields = nil
 	p.Finalizers = nil
 
-	p.Spec.Volumes = nil
+	// Volumes: only hostPath ones matter (node filesystem access); keep
+	// those as name + hostPath and drop the rest.
+	var hostVols []corev1.Volume
+	for _, v := range p.Spec.Volumes {
+		if v.HostPath != nil {
+			hostVols = append(hostVols, corev1.Volume{
+				Name:         v.Name,
+				VolumeSource: corev1.VolumeSource{HostPath: v.HostPath},
+			})
+		}
+	}
+	p.Spec.Volumes = hostVols
 	p.Spec.NodeSelector = nil
 	p.Spec.Tolerations = nil
 	p.Spec.Affinity = nil
@@ -60,7 +71,7 @@ func TrimService(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	s.Annotations = nil
+	s.Annotations = FilterAnnotations(s.Annotations)
 	s.ManagedFields = nil
 	s.Finalizers = nil
 	s.Status.Conditions = nil
@@ -72,7 +83,7 @@ func TrimIngress(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	i.Annotations = nil
+	i.Annotations = FilterAnnotations(i.Annotations)
 	i.ManagedFields = nil
 	i.Finalizers = nil
 	return i, nil
@@ -123,7 +134,7 @@ func TrimUnstructured(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	u.SetAnnotations(nil)
+	u.SetAnnotations(FilterAnnotations(u.GetAnnotations()))
 	u.SetManagedFields(nil)
 	u.SetFinalizers(nil)
 	unstructured.RemoveNestedField(u.Object, "status", "conditions")
@@ -144,8 +155,7 @@ func stripContainer(c *corev1.Container) {
 	c.ReadinessProbe = nil
 	c.StartupProbe = nil
 	c.Lifecycle = nil
-	c.SecurityContext = nil
-	c.Ports = nil
+	c.Ports = hostPortsOnly(c.Ports)
 }
 
 func stripEphemeral(c *corev1.EphemeralContainerCommon) {
@@ -160,6 +170,59 @@ func stripEphemeral(c *corev1.EphemeralContainerCommon) {
 	c.ReadinessProbe = nil
 	c.StartupProbe = nil
 	c.Lifecycle = nil
-	c.SecurityContext = nil
-	c.Ports = nil
+	c.Ports = hostPortsOnly(c.Ports)
+}
+
+// hostPortsOnly keeps the container ports bound on the node (hostPort),
+// the only ones with security meaning; the rest are documentation.
+func hostPortsOnly(in []corev1.ContainerPort) []corev1.ContainerPort {
+	var out []corev1.ContainerPort
+	for _, p := range in {
+		if p.HostPort != 0 {
+			out = append(out, corev1.ContainerPort{HostPort: p.HostPort, ContainerPort: p.ContainerPort, Protocol: p.Protocol})
+		}
+	}
+	return out
+}
+
+// TrimNamespace keeps labels (Pod Security Admission levels live there)
+// and allowlisted annotations.
+func TrimNamespace(obj any) (any, error) {
+	ns, ok := obj.(*corev1.Namespace)
+	if !ok {
+		return obj, nil
+	}
+	ns.Annotations = FilterAnnotations(ns.Annotations)
+	ns.ManagedFields = nil
+	ns.Finalizers = nil
+	ns.Spec = corev1.NamespaceSpec{}
+	ns.Status.Conditions = nil
+	return ns, nil
+}
+
+// TrimNetworkPolicy keeps the full spec (it is the payload) and drops
+// bookkeeping metadata.
+func TrimNetworkPolicy(obj any) (any, error) {
+	np, ok := obj.(*networkingv1.NetworkPolicy)
+	if !ok {
+		return obj, nil
+	}
+	np.Annotations = FilterAnnotations(np.Annotations)
+	np.ManagedFields = nil
+	np.Finalizers = nil
+	return np, nil
+}
+
+// TrimPolicyCRD is TrimUnstructured for the generic policy CRDs: the
+// spec is passed through verbatim, so the whole status is dropped.
+func TrimPolicyCRD(obj any) (any, error) {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return obj, nil
+	}
+	u.SetAnnotations(FilterAnnotations(u.GetAnnotations()))
+	u.SetManagedFields(nil)
+	u.SetFinalizers(nil)
+	unstructured.RemoveNestedField(u.Object, "status")
+	return u, nil
 }

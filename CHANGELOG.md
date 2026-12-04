@@ -8,6 +8,48 @@ release. Bump it (and write the notes) in a PR; when that PR merges to
 section as the notes, plus the matching image and Helm chart. You never
 create tags by hand.
 
+## [0.4.0] - 2026-12-04
+
+### Features
+
+- Security posture on Container records: `security_context` (privileged,
+  privilege escalation, run-as-non-root/user/group, read-only root
+  filesystem, capabilities, seccomp, AppArmor, procMount, SELinux type),
+  `host_ports`, and `pod_security` (service account and token automount,
+  host network/PID/IPC/users, pod security context, sysctls, hostPath
+  volumes). Unset settings are omitted so they stay distinct from `false`.
+- Allowlisted `annotations` on Service, Ingress, Gateway, routes, Traefik
+  routes and the new kinds. The default list covers the NHN publishing
+  annotations from docs.nhn.no (`ipam.vitistack.io/zone`,
+  `securitypolicies.vitistack.io/*`, `gatewayapi-operator.vitistack.io/*`,
+  `dns.nhn.no/*`, `cert-manager.io/*`, AKO/AVI) plus nginx/Traefik ingress
+  and cloud LB keys. Extend with `SCAM_ANNOTATION_PREFIXES`.
+- New record kinds: `Namespace` (Pod Security Admission labels) and
+  `NetworkPolicy` (with `denies_all_ingress` / `denies_all_egress`).
+- New generic policy CRD kinds, watched when installed: Antrea and Cilium
+  network policies, AKO `HostRule` / `HTTPRule` / `L4Rule` (WAF, access
+  datascripts), Envoy Gateway `SecurityPolicy` / `ClientTrafficPolicy`,
+  and `BackendTLSPolicy`. `spec` is passed through verbatim.
+- Service records gain `load_balancer_class`,
+  `load_balancer_source_ranges` and `external_traffic_policy`; Gateway
+  listeners gain `tls_mode`, `certificate_refs` and `allowed_routes_from`.
+
+### Changes
+
+- Push batches are capped at 4 MiB as well as 2,000 records, to stay
+  under SPAM's 10 MiB request limit now that records can carry policy
+  specs.
+- NetworkPolicy and policy CRDs are probed with a one-item list before
+  they are watched; if the ClusterRole doesn't grant them the agent logs
+  a warning and skips them instead of hanging in cache sync.
+
+### Upgrade notes
+
+- Upgrade SPAM first: older SPAM rejects the new kinds (harmless, but
+  counted as rejected).
+- The ClusterRole gains `networkpolicies` and the policy CRD groups.
+  Update it with the image (the Helm chart does this).
+
 ## [0.3.1] - 2026-12-04
 
 ### Build

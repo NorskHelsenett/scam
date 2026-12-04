@@ -22,6 +22,11 @@ const (
 	maxBackoff               = 5 * time.Minute
 	maxBufferSize            = 10_000
 	pushBatchLimit           = 2_000
+	// pushBatchMaxBytes keeps one push body well under SPAM's 10 MiB
+	// request cap. Records now carry verbatim policy CRD specs (Antrea,
+	// Cilium), which can be large, so the record count alone no longer
+	// bounds the body size.
+	pushBatchMaxBytes = 4 << 20
 	// shutdownFlushTimeout bounds the final best-effort flush on
 	// shutdown. Without it, an unreachable SPAM holds the process for
 	// the full 30s client timeout per batch (up to 5 batches), eating
@@ -171,10 +176,7 @@ func scanMaxEventID(records []json.RawMessage) uint64 {
 func pushAll(ctx context.Context, client *http.Client, endpoint string, records []json.RawMessage) (uint64, []json.RawMessage, bool) {
 	var lastSeen uint64
 	for len(records) > 0 {
-		batch := records
-		if len(batch) > pushBatchLimit {
-			batch = records[:pushBatchLimit]
-		}
+		batch := records[:batchEnd(records)]
 		seen, ok := push(ctx, client, endpoint, batch)
 		if !ok {
 			return lastSeen, records, false
@@ -185,6 +187,23 @@ func pushAll(ctx context.Context, client *http.Client, endpoint string, records 
 		}
 	}
 	return lastSeen, nil, true
+}
+
+// batchEnd returns how many leading records fit in one push: at most
+// pushBatchLimit records and pushBatchMaxBytes of JSON. Always at least
+// one, so a single oversized record still goes out on its own.
+func batchEnd(records []json.RawMessage) int {
+	size := 2 // the enclosing []
+	for i, r := range records {
+		if i == pushBatchLimit {
+			return i
+		}
+		size += len(r) + 1 // record + comma
+		if i > 0 && size > pushBatchMaxBytes {
+			return i
+		}
+	}
+	return len(records)
 }
 
 func push(ctx context.Context, client *http.Client, endpoint string, records []json.RawMessage) (uint64, bool) {

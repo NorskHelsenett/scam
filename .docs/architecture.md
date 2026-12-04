@@ -14,6 +14,9 @@ Design choices, constraints, and the few non-obvious mechanisms.
 | GatewayClass | `gateway.networking.k8s.io/v1*` | yes | controller identity |
 | HTTPRoute / GRPCRoute / TLSRoute / TCPRoute | `gateway.networking.k8s.io/*` | yes | hostnames + backend refs |
 | IngressRoute / IngressRouteTCP / IngressRouteUDP | `traefik.io/v1alpha1` (or `traefik.containo.us`) | yes | Traefik-native routing with FQDNs in `match` strings |
+| Namespace | `core/v1` | no | Pod Security Admission labels; NetworkPolicy namespaceSelector targets |
+| NetworkPolicy | `networking.k8s.io/v1` | no (skipped if RBAC forbids) | which pods are isolated and from what |
+| Policy CRDs (Antrea, Cilium, AKO HostRule/HTTPRule/L4Rule, Envoy Gateway SecurityPolicy/ClientTrafficPolicy, BackendTLSPolicy) | various | yes (discovery + list probe) | network policy, WAF, access lists, auth, TLS; see `policycrd.go` |
 
 Optional resources are only watched if the CRD group is advertised by the
 API server's discovery endpoint — see `discoverGatewayAPI()` in
@@ -29,11 +32,12 @@ Secrets (out of scope), ConfigMaps (out of scope).
 
 Target: single-digit MiB RSS on a normal cluster.
 
-1. **SharedInformer with `SetTransform`** (`transforms.go`). Every
+1. **SharedInformer with `SetTransform`** (`transform.go`). Every
    cached object is passed through a per-kind transform function that
-   nils out fields we never read — annotations, managed fields, volumes,
-   env vars, probes, resources, security contexts, affinity, tolerations,
-   topology constraints, status conditions. The transform mutates the
+   nils out fields we never read — non-allowlisted annotations, managed
+   fields, non-hostPath volumes, env vars, probes, resources, affinity,
+   tolerations, topology constraints, status conditions. Security
+   contexts and hostPort container ports are kept (0.4.0). The transform mutates the
    object before it enters the cache, so the memory savings persist for
    the life of the process. Informer cache entries shrink by ~60–80%.
 2. **Resync period `0`** — no periodic relists. Watch events are the

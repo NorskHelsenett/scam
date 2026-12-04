@@ -37,6 +37,7 @@ func EmitService(event string, s *corev1.Service) {
 		"namespace", s.Namespace,
 		"name", s.Name,
 		"labels", s.Labels,
+		"annotations", s.Annotations,
 		"service_type", string(s.Spec.Type),
 		"cluster_ips", s.Spec.ClusterIPs,
 		"external_ips", s.Spec.ExternalIPs,
@@ -45,6 +46,9 @@ func EmitService(event string, s *corev1.Service) {
 		"ports", ports,
 		"lb_ips", lbIPs,
 		"lb_hostnames", lbHosts,
+		"load_balancer_class", derefStr(s.Spec.LoadBalancerClass),
+		"load_balancer_source_ranges", s.Spec.LoadBalancerSourceRanges,
+		"external_traffic_policy", string(s.Spec.ExternalTrafficPolicy),
 	)
 }
 

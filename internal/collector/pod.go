@@ -77,19 +77,21 @@ type containerRef struct {
 	name string
 	spec string // image as-specified in PodSpec
 	id   string // imageID as resolved in status
+	sc   *corev1.SecurityContext
+	port []corev1.ContainerPort // hostPort entries only (see TrimPod)
 }
 
 func collectContainers(p *corev1.Pod) []containerRef {
 	n := len(p.Spec.InitContainers) + len(p.Spec.Containers) + len(p.Spec.EphemeralContainers)
 	out := make([]containerRef, 0, n)
 	for _, c := range p.Spec.InitContainers {
-		out = append(out, containerRef{"init", c.Name, c.Image, statusImageID(p.Status.InitContainerStatuses, c.Name)})
+		out = append(out, containerRef{"init", c.Name, c.Image, statusImageID(p.Status.InitContainerStatuses, c.Name), c.SecurityContext, c.Ports})
 	}
 	for _, c := range p.Spec.Containers {
-		out = append(out, containerRef{"main", c.Name, c.Image, statusImageID(p.Status.ContainerStatuses, c.Name)})
+		out = append(out, containerRef{"main", c.Name, c.Image, statusImageID(p.Status.ContainerStatuses, c.Name), c.SecurityContext, c.Ports})
 	}
 	for _, c := range p.Spec.EphemeralContainers {
-		out = append(out, containerRef{"ephemeral", c.Name, c.Image, statusImageID(p.Status.EphemeralContainerStatuses, c.Name)})
+		out = append(out, containerRef{"ephemeral", c.Name, c.Image, statusImageID(p.Status.EphemeralContainerStatuses, c.Name), c.SecurityContext, c.Ports})
 	}
 	return out
 }
@@ -162,6 +164,8 @@ func EmitPod(event string, p, oldP *corev1.Pod) int {
 	}
 	ok, on := PodOwner(p)
 	cur := collectContainers(p)
+	podSec := PodSecurityOf(p)
+	podAnn := p.Annotations // already filtered by TrimPod
 	phaseChanged := oldP != nil && oldP.Status.Phase != p.Status.Phase
 	var prev map[string]containerRef
 	if oldP != nil && !phaseChanged {
@@ -198,6 +202,10 @@ func EmitPod(event string, p, oldP *corev1.Pod) int {
 			"digest", digest,
 			"image_spec", c.spec,
 			"image_id", c.id,
+			"security_context", containerSecurityOf(c.sc),
+			"host_ports", containerHostPorts(c.port),
+			"pod_security", podSec,
+			"pod_annotations", podAnn,
 		)
 		emitted++
 	}

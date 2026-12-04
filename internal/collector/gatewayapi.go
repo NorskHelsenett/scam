@@ -109,6 +109,18 @@ type gwListener struct {
 	Port     int32  `json:"port,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 	Hostname string `json:"hostname,omitempty"`
+	// TLSMode is Terminate or Passthrough; empty for plain listeners.
+	TLSMode         string      `json:"tls_mode,omitempty"`
+	CertificateRefs []objectRef `json:"certificate_refs,omitempty"`
+	// AllowedRoutesFrom is All, Same or Selector: which namespaces may
+	// attach routes to this listener. Empty means the API default (Same).
+	AllowedRoutesFrom string `json:"allowed_routes_from,omitempty"`
+}
+
+type objectRef struct {
+	Kind      string `json:"kind,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name,omitempty"`
 }
 
 type gwAddress struct {
@@ -125,6 +137,7 @@ func emitGateway(event string, gvr schema.GroupVersionResource, u *unstructured.
 		"namespace", u.GetNamespace(),
 		"name", u.GetName(),
 		"labels", u.GetLabels(),
+		"annotations", u.GetAnnotations(),
 		"gateway_class", UStr(u.Object, "spec", "gatewayClassName"),
 		"listeners", parseListeners(u),
 		"spec_addresses", parseAddresses(u.Object, "spec", "addresses"),
@@ -140,12 +153,26 @@ func parseListeners(u *unstructured.Unstructured) []gwListener {
 		if !ok {
 			continue
 		}
-		out = append(out, gwListener{
-			Name:     UStr(m, "name"),
-			Port:     UInt32(m, "port"),
-			Protocol: UStr(m, "protocol"),
-			Hostname: UStr(m, "hostname"),
-		})
+		l := gwListener{
+			Name:              UStr(m, "name"),
+			Port:              UInt32(m, "port"),
+			Protocol:          UStr(m, "protocol"),
+			Hostname:          UStr(m, "hostname"),
+			TLSMode:           UStr(m, "tls", "mode"),
+			AllowedRoutesFrom: UStr(m, "allowedRoutes", "namespaces", "from"),
+		}
+		for _, x := range USlice(m, "tls", "certificateRefs") {
+			cm, ok := x.(map[string]any)
+			if !ok {
+				continue
+			}
+			l.CertificateRefs = append(l.CertificateRefs, objectRef{
+				Kind:      UStr(cm, "kind"),
+				Namespace: UStr(cm, "namespace"),
+				Name:      UStr(cm, "name"),
+			})
+		}
+		out = append(out, l)
 	}
 	return out
 }
@@ -206,6 +233,7 @@ func emitRoute(event string, gvr schema.GroupVersionResource, u *unstructured.Un
 		"namespace", u.GetNamespace(),
 		"name", u.GetName(),
 		"labels", u.GetLabels(),
+		"annotations", u.GetAnnotations(),
 		"parent_refs", parseParentRefs(u),
 		"hostnames", UStringSlice(u.Object, "spec", "hostnames"),
 		"backends", collectRouteBackends(u),
