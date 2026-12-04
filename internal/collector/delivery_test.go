@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -494,10 +495,10 @@ func TestBatchEnd(t *testing.T) {
 
 func TestACKAgainstOldAndNewSPAM(t *testing.T) {
 	scenarios := []struct {
-		name          string
-		batch         []json.RawMessage
-		wantFireOld   bool
-		wantFireNew   bool
+		name        string
+		batch       []json.RawMessage
+		wantFireOld bool
+		wantFireNew bool
 	}{
 		{
 			name: "snapshot envelope carries the highest id",
@@ -729,3 +730,53 @@ func TestHeartbeatCarriesDeliveryHealth(t *testing.T) {
 type discardWriter struct{}
 
 func (d *discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+// overlapDetector fails if two Writes are ever in flight at once.
+type overlapDetector struct {
+	inFlight atomic.Int32
+	overlaps atomic.Int32
+	lines    atomic.Int32
+}
+
+func (o *overlapDetector) Write(p []byte) (int, error) {
+	if o.inFlight.Add(1) > 1 {
+		o.overlaps.Add(1)
+	}
+	time.Sleep(10 * time.Microsecond) // widen the window
+	o.lines.Add(1)
+	o.inFlight.Add(-1)
+	return len(p), nil
+}
+
+func TestStdoutWritesSerialised(t *testing.T) {
+	out := &overlapDetector{}
+	lc := &LineCapture{Stdout: out}
+	direct := lc.Direct()
+	big := []byte(`{"pad":"` + strings.Repeat("x", 8192) + `"}` + "\n") // > PIPE_BUF
+
+	const writers, each = 8, 50
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range each {
+				if w%2 == 0 {
+					_, _ = lc.Write(big) // Log path: buffered + stdout
+				} else {
+					_, _ = direct.Write(big) // LogLocal path: stdout only
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if n := out.overlaps.Load(); n != 0 {
+		t.Errorf("%d overlapping stdout writes", n)
+	}
+	if got := out.lines.Load(); got != writers*each {
+		t.Errorf("stdout lines = %d, want %d", got, writers*each)
+	}
+	if n, _, _ := lc.Stats(); n != writers/2*each {
+		t.Errorf("buffered %d records, want only the Write path's %d", n, writers/2*each)
+	}
+}

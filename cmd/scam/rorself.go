@@ -6,9 +6,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/NorskHelsenett/ror/pkg/clients/rorclient"
 	"github.com/NorskHelsenett/ror/pkg/clients/rorclient/v2/transports/resttransport"
@@ -272,10 +274,10 @@ func rorSelfLookup(endpoint, apikey string) (name, uid string) {
 // ok is false when the lookup failed (as opposed to answering with
 // empty fields).
 func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string, ok bool) {
-	url := strings.TrimRight(endpoint, "/") + "/v1/clusters/" + id
+	reqURL := rorClusterURL(endpoint, id)
 	ctx, cancel := context.WithTimeout(context.Background(), rorLookupTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		collector.Log.Warn("ror cluster fetch build request failed", "err", err)
 		return "", "", "", false
@@ -285,7 +287,7 @@ func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string, ok b
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		collector.Log.Warn("ror cluster fetch failed", "url", url, "err", err)
+		collector.Log.Warn("ror cluster fetch failed", "url", reqURL, "err", err)
 		return "", "", "", false
 	}
 	defer resp.Body.Close()
@@ -293,7 +295,7 @@ func rorClusterLookup(endpoint, apikey, id string) (slug, name, env string, ok b
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	if resp.StatusCode >= 300 {
 		collector.Log.Warn("ror cluster fetch non-2xx",
-			"url", url, "status", resp.StatusCode, "body", truncate(string(body), 512))
+			"url", reqURL, "status", resp.StatusCode, "body", truncate(string(body), 512))
 		return "", "", "", false
 	}
 	var out struct {
@@ -345,9 +347,22 @@ func secretKeys(data map[string][]byte) []string {
 	return out
 }
 
+// truncate caps s at n bytes for logging, cutting on a rune boundary so
+// a multi-byte character in a ROR error body is never split.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+// rorClusterURL builds the /v1/clusters/<id> URL. id comes from ROR's
+// /v2/self response, so it is escaped as a single path segment: a "/",
+// "?" or "#" in it must not reshape the request.
+func rorClusterURL(endpoint, id string) string {
+	return strings.TrimRight(endpoint, "/") + "/v1/clusters/" + url.PathEscape(id)
 }

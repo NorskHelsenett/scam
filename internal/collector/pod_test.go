@@ -225,4 +225,3 @@ func TestSamePodImagesPhaseChange(t *testing.T) {
 		t.Error("phase change should report different images")
 	}
 }
-

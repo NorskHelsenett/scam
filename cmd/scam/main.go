@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -63,6 +64,14 @@ func main() {
 	// CALLCENTER_URL is resolved after cluster identity detection so
 	// the push loop can be started with the fully-configured logger.
 	callcenterURL := strings.TrimSpace(os.Getenv("CALLCENTER_URL"))
+	// A malformed endpoint is a config error to fail on at boot, not
+	// something to retry against forever.
+	for name, raw := range map[string]string{"CALLCENTER_URL": callcenterURL, envRorAPIEndpoint: rorEndpoint()} {
+		if err := validateEndpointURL(raw); err != nil {
+			collector.Log.Error("invalid endpoint configuration", "env", name, "err", err)
+			os.Exit(1)
+		}
+	}
 
 	cfg, err := loadConfig(kubeconfig)
 	if err != nil {
@@ -132,7 +141,9 @@ func main() {
 	collector.Log = slog.New(collector.WithClusterAttrs(slog.NewJSONHandler(logDst, logOpts)))
 	collector.LogLocal = collector.Log
 	if pushCapture != nil {
-		collector.LogLocal = slog.New(collector.WithClusterAttrs(slog.NewJSONHandler(os.Stdout, logOpts)))
+		// Same stdout lock as the capture, so a LogLocal line can't
+		// interleave with a large record being written.
+		collector.LogLocal = slog.New(collector.WithClusterAttrs(slog.NewJSONHandler(pushCapture.Direct(), logOpts)))
 	}
 	collector.SetClusterAttrs(clusterAttrSet(clusterName, clusterID, environment, ror))
 
@@ -414,6 +425,26 @@ func main() {
 			collector.LogLocal.Warn("shutdown: push flush did not finish in time")
 		}
 	}
+}
+
+// validateEndpointURL accepts an empty value (feature disabled) or an
+// absolute http(s) URL with a host. Plain http is allowed: in-cluster
+// SPAM and ROR endpoints are commonly reached over http.
+func validateEndpointURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("scheme must be http or https, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return errors.New("missing host")
+	}
+	return nil
 }
 
 const (

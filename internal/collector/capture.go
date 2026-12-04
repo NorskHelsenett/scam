@@ -31,6 +31,13 @@ type LineCapture struct {
 	MaxRecords int
 	MaxBytes   int
 
+	// outMu serialises writes to Stdout. slog locks per handler, but Log
+	// and LogLocal are separate handlers on the same stdout, and a record
+	// over PIPE_BUF can be split by the kernel, so concurrent writes
+	// could interleave lines. Separate from mu so stdout I/O never holds
+	// up the push loop's buffer operations.
+	outMu sync.Mutex
+
 	mu      sync.Mutex
 	buf     []json.RawMessage
 	size    int    // sum of len(buf[i])
@@ -64,7 +71,9 @@ func (lc *LineCapture) init() {
 }
 
 func (lc *LineCapture) Write(p []byte) (int, error) {
+	lc.outMu.Lock()
 	n, err := lc.Stdout.Write(p)
+	lc.outMu.Unlock()
 	trimmed := bytes.TrimSpace(p)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		rec := json.RawMessage(append([]byte(nil), trimmed...))
@@ -86,6 +95,18 @@ func (lc *LineCapture) Write(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// Direct returns a writer to Stdout that shares Write's stdout lock but
+// does not buffer: for LogLocal, whose lines must not be pushed.
+func (lc *LineCapture) Direct() io.Writer { return directWriter{lc} }
+
+type directWriter struct{ lc *LineCapture }
+
+func (d directWriter) Write(p []byte) (int, error) {
+	d.lc.outMu.Lock()
+	defer d.lc.outMu.Unlock()
+	return d.lc.Stdout.Write(p)
 }
 
 // evictLocked drops the oldest records until both caps hold. Never
